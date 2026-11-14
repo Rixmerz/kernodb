@@ -34,11 +34,12 @@
 //! (`kerno_db`); `emulated_log` has no directory to open, and its legacy case
 //! is `legacy_units_without_a_token_stay_readable`.
 //!
-//! Counts (`cargo test --release -p kerno-units --test public_ids`, as the
-//! runner lists them): without the `test-support` feature 49 tests (48 run,
-//! 1 ignored: `regenerate_fixture`, a by-hand regenerator of the committed
-//! fixture), with it 79 (78 run, 1 ignored). Of those, 22 run on each engine
-//! without the feature (44) and 37 with it (74); the other 5 are
+//! The target builds only with the `test-support` feature (its fixture
+//! builds undo layer 5 with a raw commit, `harness::units::to_legacy`).
+//! Counts (`cargo test --release -p kerno-units --features test-support
+//! --test public_ids`, as the runner lists them): 79 tests (78 run, 1
+//! ignored: `regenerate_fixture`, a by-hand regenerator of the committed
+//! fixture). Of those, 37 run on each engine (74); the other 5 are
 //! engine-free: the text, the table of vectors, the fixture manifest, the
 //! regenerator and the single-engine legacy-directory test.
 

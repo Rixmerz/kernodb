@@ -41,7 +41,9 @@ use kerno_testkit::emulated::Emulated;
 use kerno_testkit::reference::LogEngine;
 use kerno_testkit::rng::Rng;
 use kerno_testkit::vfs::{CrashKind, SimVfs};
-use kerno_units::codec::{IndexMeta, Key, LayerMeta, MAX_LAYER_VERSION, UnitHead};
+#[cfg(feature = "test-support")]
+use kerno_units::codec::{IndexMeta, LayerMeta, MAX_LAYER_VERSION};
+use kerno_units::codec::{Key, UnitHead};
 use kerno_units::payload::PAYLOAD_CODEC_OPAQUE;
 use kerno_units::*;
 
@@ -578,12 +580,16 @@ pub fn raw<E: TxnEngine>(db: &UnitDb<E>) -> Dump {
 /// history policy kept. A build of this layer cannot write such a store, so
 /// the fixtures and tests of the older layers undo what it wrote. It is one
 /// raw commit, so the commit sequence moves by one. A ready index stays ready.
+/// Needs `UnitDb::raw_commit`, so it exists only with the `test-support`
+/// feature; the targets that call it say so in `Cargo.toml`.
+#[cfg(feature = "test-support")]
 pub fn to_legacy<E: Target>(db: &UnitDb<E>, version: u32) {
     try_to_legacy(db, version).expect("to_legacy");
 }
 
 /// [`to_legacy`] for a crash sweep, where the device may be gone: the error
 /// instead of a panic.
+#[cfg(feature = "test-support")]
 pub fn try_to_legacy<E: Target>(db: &UnitDb<E>, version: u32) -> Result<(), UnitError> {
     let snap = db.raw_snapshot()?;
     let (dump, now) = (dump(&snap), snap.seq());
