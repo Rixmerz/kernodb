@@ -41,6 +41,8 @@ use kerno_testkit::emulated::Emulated;
 use kerno_testkit::reference::LogEngine;
 use kerno_testkit::rng::Rng;
 use kerno_testkit::vfs::{CrashKind, SimVfs};
+#[cfg(feature = "test-support")]
+use kerno_units::codec::{IndexMeta, LayerMeta, MAX_LAYER_VERSION};
 use kerno_units::codec::{Key, UnitHead};
 use kerno_units::payload::PAYLOAD_CODEC_OPAQUE;
 use kerno_units::*;
@@ -571,6 +573,42 @@ pub fn dump<S: Snapshot>(s: &S) -> Dump {
 
 pub fn raw<E: TxnEngine>(db: &UnitDb<E>) -> Dump {
     dump(&db.raw_snapshot().expect("snapshot"))
+}
+
+/// Leaves the store as a build before layer 5 left it: the live-unit count
+/// records (`0x73`, `units-v5.md`) removed and the mark at `version`, its
+/// history policy kept. A build of this layer cannot write such a store, so
+/// the fixtures and tests of the older layers undo what it wrote. It is one
+/// raw commit, so the commit sequence moves by one. A ready index stays ready.
+/// Needs `UnitDb::raw_commit`, so it exists only with the `test-support`
+/// feature; the targets that call it say so in `Cargo.toml`.
+#[cfg(feature = "test-support")]
+pub fn to_legacy<E: Target>(db: &UnitDb<E>, version: u32) {
+    try_to_legacy(db, version).expect("to_legacy");
+}
+
+/// [`to_legacy`] for a crash sweep, where the device may be gone: the error
+/// instead of a panic.
+#[cfg(feature = "test-support")]
+pub fn try_to_legacy<E: Target>(db: &UnitDb<E>, version: u32) -> Result<(), UnitError> {
+    let snap = db.raw_snapshot()?;
+    let (dump, now) = (dump(&snap), snap.seq());
+    let mark_key = Key::LayerMeta { name: "layer".into() }.encode().unwrap();
+    let mut puts: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+        dump.iter().filter(|(k, _)| k[0] == 0x73).map(|(k, _)| (k.clone(), None)).collect();
+    let mark = &dump.iter().find(|(k, _)| *k == mark_key).expect("layer mark").1;
+    let meta = LayerMeta::decode_upto(mark, MAX_LAYER_VERSION).unwrap();
+    puts.push((mark_key, Some(LayerMeta { layer_version: version, ..meta }.encode().unwrap())));
+    // A ready index stays ready: its watermark moves to the commit this one makes.
+    let index_key = Key::IndexMeta.encode().unwrap();
+    if let Some((_, raw)) = dump.iter().find(|(k, _)| *k == index_key) {
+        let index = IndexMeta::decode(raw).unwrap();
+        if index.watermark.0 == now {
+            let ready = IndexMeta { watermark: CommitSeq(index.watermark.0 + 1), ..index };
+            puts.push((index_key, Some(ready.encode().unwrap())));
+        }
+    }
+    db.raw_commit(puts).map(|_| ())
 }
 
 pub fn seq<E: TxnEngine>(db: &UnitDb<E>) -> u64 {

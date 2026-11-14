@@ -59,8 +59,9 @@
 //!
 //! ponytail: the `N / 2` prior and the probe limit are fixed numbers, not
 //! learned; W1 (1 % selective type filter) is decided by the probe alone.
-//! Upgrade path: a per-type entry count in `IDX_META`, written by the build,
-//! once a workload shows the prior choosing the slower path.
+//! Upgrade path: the per-type live count of layer 5 (`type_count.rs`) now
+//! exists and could replace the `N / 2` prior, once a workload shows the prior
+//! choosing the slower path; the planner does not read it yet.
 
 use std::collections::BTreeSet;
 use std::ops::Bound;

@@ -69,12 +69,18 @@
 //! entries. [`IndexPath`] lets a caller pick the path, which the
 //! differential tests do to hold each one to the reference.
 //!
+//! A read of either index is checked against the live count of each unit
+//! type that [`crate::type_count`] keeps (layer 5, `units-v5.md`): a lost
+//! entry, or a total in `IDX_META` lowered to match one, is `Corruption` for a
+//! type that has a count, never a short answer (K2).
+//!
 //! ponytail: a build holds every entry in memory and writes them in one
 //! batch, so it is limited by the engine's batch limits (1 Mi operations and
 //! 64 MiB by default; beyond them it fails with `ChangeSetTooLarge` and the
 //! status is `Failed`). Upgrade path: build in key-ordered chunks under a
 //! `Building` record (not needed by W1, which builds 100 000 units in under 1 s).
 
+use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -362,15 +368,27 @@ impl<E: Engine> UnitSnapshot<E> {
     /// The `IDX_TYPE` entries of `unit_type` (and `schema_version`), opened
     /// as units in unit id order.
     fn scan_type(&self, unit_type: &str, schema_version: Option<u32>) -> Result<Vec<Unit>, UnitError> {
-        let Some((start, end)) = Key::type_range(unit_type, schema_version) else {
+        // The live count of the type (P5, K2): one point read. With a record
+        // the whole range of the type is walked, even when the filter fixes a
+        // schema version, because the count is per type; the entries of other
+        // versions are skipped by their key. Without one (a database written
+        // before layer 5) only the asked range is walked, as before.
+        let counted = crate::type_count::expected_one(&self.snap, unit_type)?;
+        let Some((start, end)) = Key::type_range(unit_type, if counted.is_some() { None } else { schema_version })
+        else {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
+        let mut seen = 0u64;
         scan_all(&self.snap, start, end, |k, v| {
             let Key::IndexType { unit_type: t, schema_version: sv, unit } = Key::decode(k)? else {
                 return Err(corruption("a key in the IDX_TYPE range is not an IDX_TYPE".into()));
             };
+            seen += 1;
             decode_type_entry(v).map_err(|e| context(e, &format!("IDX_TYPE of unit {unit}")))?;
+            if schema_version.is_some_and(|f| f != sv) {
+                return Ok(());
+            }
             let Some(u) = self.get_unit(unit)? else {
                 return Err(corruption(format!("IDX_TYPE entry of unit {unit} has no UNIT_HEAD")));
             };
@@ -380,6 +398,13 @@ impl<E: Engine> UnitSnapshot<E> {
             out.push(u);
             Ok(())
         })?;
+        if let Some(want) = counted
+            && seen != want
+        {
+            return Err(corruption(format!(
+                "IDX_TYPE holds {seen} entries of a unit type whose count record says {want} active units"
+            )));
+        }
         // Without a schema version the range is ordered by version first.
         if schema_version.is_none() {
             out.sort_by_key(|u| u.id);
@@ -393,12 +418,20 @@ impl<E: Engine> UnitSnapshot<E> {
         let (start, end) = Key::tag_range(TAG_IDX_PRIMARY);
         let mut out = Vec::new();
         let mut seen = 0u64;
+        // Entries per unit type, whatever the filter, against the live counts.
+        let mut by_type: BTreeMap<String, u64> = BTreeMap::new();
         scan_all(&self.snap, start, end, |k, v| {
             let Key::IndexPrimary { unit } = Key::decode(k)? else {
                 return Err(corruption("a key in the IDX_PRIMARY range is not an IDX_PRIMARY".into()));
             };
             seen += 1;
             let entry = PrimaryEntry::decode(v).map_err(|e| context(e, &format!("IDX_PRIMARY of unit {unit}")))?;
+            match by_type.get_mut(&entry.unit_type) {
+                Some(n) => *n += 1,
+                None => {
+                    by_type.insert(entry.unit_type.clone(), 1);
+                }
+            }
             if !filter.matches(&entry.unit_type, entry.schema_version) {
                 return Ok(());
             }
@@ -415,12 +448,15 @@ impl<E: Engine> UnitSnapshot<E> {
             Ok(())
         })?;
         // The scan visits every entry whatever the filter, so a lost entry
-        // shows as a shortfall against the count `IDX_META` holds (K2). A
-        // count lowered to match is not seen here; `verify_units` finds it.
-        // The count comes from the caller's read: no extra lookup.
+        // shows as a shortfall against the count `IDX_META` holds (K2). The
+        // count comes from the caller's read: no extra lookup.
         if seen != entries {
             return Err(corruption(format!("IDX_META counts {entries} entries but IDX_PRIMARY holds {seen}")));
         }
+        // A total lowered to match a lost entry passes the check above; the
+        // live count of each type does not (P5, one range scan). A type with
+        // no record (counted before layer 5) is not checked.
+        crate::type_count::compare(&crate::type_count::expected_all(&self.snap)?, &by_type)?;
         Ok(out)
     }
 }

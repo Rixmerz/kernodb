@@ -114,15 +114,21 @@ fn count_range(unit: UnitId, dir: Direction) -> (Vec<u8>, Vec<u8>) {
     (start, end)
 }
 
-fn encode_value(count: u64) -> Vec<u8> {
+pub(crate) fn encode_value(count: u64) -> Vec<u8> {
     let mut v = vec![REL_COUNT_RECORD_VERSION, 0];
     v.extend_from_slice(&count.to_be_bytes());
     v
 }
 
-/// The count of a record value: envelope first (so a newer shape is a newer
-/// layer, not damage), then length, then the range of the count.
+/// The count of an adjacency record value (at least 1).
 fn decode_value(v: &[u8]) -> Result<u64, DecodeError> {
+    decode_count(v, 1)
+}
+
+/// The count of a record value: envelope first (so a newer shape is a newer
+/// layer, not damage), then length, then the range of the count (`min..`).
+/// The live-unit counts of layer 5 share this shape and allow 0.
+pub(crate) fn decode_count(v: &[u8], min: u64) -> Result<u64, DecodeError> {
     let (Some(&version), Some(&flags)) = (v.first(), v.get(1)) else {
         return Err(DecodeError::new(
             UnitRule::Unit9,
@@ -150,7 +156,7 @@ fn decode_value(v: &[u8]) -> Result<u64, DecodeError> {
         ));
     }
     let count = u64::from_be_bytes(v[2..].try_into().unwrap_or([0; 8]));
-    if count == 0 {
+    if count < min {
         return Err(DecodeError::new(
             UnitRule::Unit12,
             "count record with a count of 0 (the record is removed instead)",

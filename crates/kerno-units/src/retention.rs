@@ -562,7 +562,7 @@ impl<E: TxnEngine> UnitDb<E> {
             }
             let mut retained = 0;
             for ((p, take), points) in accepted.iter().zip(rest) {
-                cs.retain(p.unit, p.plan.keep_from, p.plan.keep_kind, points)?;
+                cs.retain(p.unit, p.plan.keep_from, p.plan.keep_kind, points, None)?;
                 retained += 1;
                 report.revisions_pruned += p.plan.pruned;
                 report.payloads_dropped += *take as u64;
