@@ -62,6 +62,20 @@ fn each_identity_field_changes_the_identity() {
     }
 }
 
+/// F-04 (I-25): the profile is part of the identity. Everything else is equal,
+/// so a changed identity can only come from the profile; the engine plays no
+/// part in the identity, so there is nothing to run on two engines here (the
+/// registered pair is covered on both in `derived_replace.rs`).
+#[test]
+fn changing_only_the_profile_changes_the_identity() {
+    let base = desc(&[rev(1, 1)], "embed", 1);
+    let a = base.clone().with_profile("model-a");
+    let b = base.clone().with_profile("model-b");
+    assert_ne!(a.id(), b.id(), "two profiles");
+    assert_ne!(base.id(), a.id(), "no profile and a profile");
+    assert_eq!(a.id(), base.clone().with_profile("model-a").id(), "the same profile is the same identity");
+}
+
 #[test]
 fn a_descriptor_needs_a_source_and_a_method() {
     assert_eq!(DerivedDescriptor::new([], "embed", 1, params(&[]), [0; 32]).unwrap_err(), DerivedError::EmptySources);
