@@ -296,7 +296,12 @@ fn run(args: &[String]) -> Result<Output, CliError> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `std::env::args()` panics on an argument that is not Unicode: say so in one line instead.
+    let args: Result<Vec<String>, _> = std::env::args_os().skip(1).map(|a| a.into_string()).collect();
+    let Ok(args) = args else {
+        eprintln!("kerno: an argument is not valid Unicode");
+        return ExitCode::from(2);
+    };
     match run(&args) {
         Ok(out) => {
             let mut stdout = std::io::stdout().lock();
