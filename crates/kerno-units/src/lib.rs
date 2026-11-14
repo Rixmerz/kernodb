@@ -50,6 +50,7 @@ pub mod reclaim;
 pub mod reference;
 pub mod retention;
 pub mod suppression;
+pub mod type_count;
 pub mod types;
 pub mod vector_store;
 pub mod verify;

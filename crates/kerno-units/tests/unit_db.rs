@@ -26,7 +26,7 @@ use kerno_testkit::harness::seeds;
 use kerno_testkit::reference::LogEngine;
 use kerno_testkit::rng::Rng;
 use kerno_testkit::vfs::{CrashKind, SimVfs, Vfs};
-use kerno_units::codec::{Key, LayerMeta, Record, RevisionMeta, UnitHead};
+use kerno_units::codec::{Key, LayerMeta, MAX_LAYER_VERSION, Record, RevisionMeta, UnitHead};
 use kerno_units::payload::PAYLOAD_CODEC_OPAQUE;
 use kerno_units::*;
 
@@ -544,11 +544,17 @@ fn written_records_decode<E: TxnEngine>() {
     assert_eq!(scenario(&db, 4), 4);
     let all = raw(&db);
     let mut records = Vec::new();
+    let mut live = 0;
     for (k, v) in &all {
-        records.push(Record::decode(k, v).unwrap_or_else(|e| panic!("{e}")));
+        if k[0] == 0x73 {
+            // Live-unit counts (units-v5) are outside `Record`.
+            live += kerno_units::type_count::check_shape(k, v).expect("count record");
+            continue;
+        }
+        records.push(Record::decode_upto(k, v, MAX_LAYER_VERSION).unwrap_or_else(|e| panic!("{e}")));
     }
     let tags: BTreeSet<u8> = all.iter().map(|(k, _)| k[0]).collect();
-    assert_eq!(tags, BTreeSet::from([0x01, 0x10, 0x20, 0x21, 0x30, 0x31]));
+    assert_eq!(tags, BTreeSet::from([0x01, 0x10, 0x20, 0x21, 0x30, 0x31, 0x73]));
     let metas: BTreeMap<(UnitId, RevNo), RevisionMeta> = records
         .iter()
         .filter_map(|r| match r {
@@ -577,7 +583,8 @@ fn written_records_decode<E: TxnEngine>() {
         match r {
             Record::LayerMeta { name, meta } => {
                 assert_eq!(name, "layer");
-                assert_eq!(*meta, LayerMeta { layer_version: 1, history_policy: HistoryPolicy::Versioned });
+                // The first unit created raises the mark to the layer of the live counts.
+                assert_eq!(*meta, LayerMeta { layer_version: 5, history_policy: HistoryPolicy::Versioned });
             }
             Record::CsMember { seq, member, .. } => {
                 *members.entry(*seq).or_default() += 1;
@@ -597,6 +604,11 @@ fn written_records_decode<E: TxnEngine>() {
     }
     let heads = records.iter().filter(|r| matches!(r, Record::UnitHead { .. })).count();
     assert_eq!(heads, 4);
+    let active = records
+        .iter()
+        .filter(|r| matches!(r, Record::UnitHead { head, .. } if head.lifecycle == Lifecycle::Active))
+        .count();
+    assert_eq!(live, active as u64, "the live counts add up to the active heads");
     // Deleted unit: head kept, no payload.
     let gone = db.get_unit(id(1)).unwrap().expect("tombstone head");
     assert_eq!((gone.lifecycle, gone.payload, gone.head), (Lifecycle::Deleted, None, RevNo(4)));
@@ -786,8 +798,8 @@ fn open_and_mark<E: TxnEngine>() {
     db.create_unit(new_unit("doc", b"x"), meta()).unwrap();
     let mark = db.raw_snapshot().unwrap().get(&mark_key).unwrap().expect("mark");
     assert_eq!(
-        LayerMeta::decode(&mark).unwrap(),
-        LayerMeta { layer_version: 1, history_policy: HistoryPolicy::Versioned }
+        LayerMeta::decode_upto(&mark, MAX_LAYER_VERSION).unwrap(),
+        LayerMeta { layer_version: 5, history_policy: HistoryPolicy::Versioned }
     );
     db.close().unwrap();
     open::<E>(&disk, &cfg()).expect("reopen a units database").close().unwrap();
@@ -799,8 +811,8 @@ fn open_and_mark<E: TxnEngine>() {
 
     // A newer layer, a damaged mark.
     let disk = SimVfs::new(12);
-    raw_commit::<E>(&disk, &[(&mark_key, &[1, 0, 0, 0, 0, 5, 2])]);
-    assert!(matches!(open::<E>(&disk, &cfg()), Err(UnitError::IncompatibleLayer { found: 5, supported: 4 })));
+    raw_commit::<E>(&disk, &[(&mark_key, &[1, 0, 0, 0, 0, 6, 2])]);
+    assert!(matches!(open::<E>(&disk, &cfg()), Err(UnitError::IncompatibleLayer { found: 6, supported: 5 })));
     let disk = SimVfs::new(13);
     raw_commit::<E>(&disk, &[(&mark_key, &[0, 0, 0, 0, 0, 1, 2])]);
     let e = open::<E>(&disk, &cfg()).err().expect("damaged mark");
@@ -978,15 +990,16 @@ fn kerno_batch_limit_breaks_the_changeset() {
     use kerno_storage::{Config, Limits};
     let disk = SimVfs::new(19);
     let mut config = Config::from(&Options::small_for_tests());
-    config.limits = Limits { max_batch_ops: 6, ..Limits::default() };
+    config.limits = Limits { max_batch_ops: 7, ..Limits::default() };
     let engine = KernoDb::open(disk.as_vfs(), Path::new(DIR), &config).expect("engine");
     let db = UnitDb::from_engine(engine, &cfg()).expect("open");
-    // Mark + head + REV_META + REV_PAYLOAD + member + CHANGESET = 6: at the limit.
+    // Mark + head + REV_META + REV_PAYLOAD + member + CHANGESET + live count = 7: at the limit.
     db.create_unit(new_unit("doc", b"1"), meta()).expect("exactly at the batch limit");
     let mut cs = db.begin_changeset(meta()).unwrap();
     cs.create(new_unit("doc", b"2")).unwrap();
     let e = cs.create(new_unit("doc", b"3")).unwrap_err();
-    assert!(matches!(e, UnitError::ChangeSetTooLarge { ops: 7, .. }), "{e}");
+    // The second create took 5 writes (its live count rewritten, head, REV_META, REV_PAYLOAD, member); the third stops at its REV_META.
+    assert!(matches!(e, UnitError::ChangeSetTooLarge { ops: 8, .. }), "{e}");
     assert!(matches!(cs.create(new_unit("doc", b"4")), Err(UnitError::ChangeSetClosed)));
     assert!(matches!(cs.get_unit(id(1)), Err(UnitError::ChangeSetClosed)));
     assert!(matches!(cs.commit(), Err(UnitError::ChangeSetClosed)));

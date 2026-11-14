@@ -48,7 +48,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use harness::units::{Target, open_units, raw};
+use harness::units::{Target, open_units, raw, to_legacy};
 use kerno_core::contract::Options;
 use kerno_storage::KernoDb;
 use kerno_testkit::sha256;
@@ -170,15 +170,15 @@ fn mark_is_raised_to_3_by_the_first_token_and_never_lowered<E: Target>() {
     let disk = SimVfs::new(16);
     let db = open::<E>(&disk);
     let unit = plain(&db, b"before");
-    assert_eq!(layer_version(&db), 1, "a database without tokens stays at layer 1");
+    assert_eq!(layer_version(&db), 5, "the first unit raised the mark to the layer of the live counts");
     let (with_token, _) = issue(&db, b"token");
-    assert_eq!(layer_version(&db), 3);
+    assert_eq!(layer_version(&db), 5, "a token needs layer 3, which layer 5 includes");
     // Neither deleting the only token nor a policy change lowers it.
     delete(&db, with_token);
     assert_eq!(token_records(&db), (0, 0));
     db.set_policy("doc", HistoryPolicy::Versioned, ChangeMeta::default()).unwrap();
     plain(&db, b"after");
-    assert_eq!(layer_version(&db), 3);
+    assert_eq!(layer_version(&db), 5);
     assert!(db.get_unit(unit).unwrap().is_some());
     clean(&db);
 }
@@ -189,15 +189,15 @@ fn layer2_reader_refuses_a_database_with_tokens<E: Target>() {
     issue(&db, b"x");
     let mark = mark_of(&db);
     // A build that knows layers 1 and 2 reads the mark first and refuses it.
-    for reader in [1, 2] {
+    for reader in [1, 2, 3, 4] {
         let e = LayerMeta::decode_upto(&mark, reader).unwrap_err();
-        assert_eq!((e.rule, e.found_layer_version), (UnitRule::Unit16, Some(3)), "reader {reader}");
+        assert_eq!((e.rule, e.found_layer_version), (UnitRule::Unit16, Some(5)), "reader {reader}");
         assert_eq!(e.class(), ErrorClass::IncompatibleLayer);
         assert!(
-            matches!(UnitError::from(e), UnitError::IncompatibleLayer { found: 3, supported } if supported == reader)
+            matches!(UnitError::from(e), UnitError::IncompatibleLayer { found: 5, supported } if supported == reader)
         );
     }
-    assert_eq!(LayerMeta::decode_upto(&mark, MAX_LAYER_VERSION).unwrap().layer_version, 3);
+    assert_eq!(LayerMeta::decode_upto(&mark, MAX_LAYER_VERSION).unwrap().layer_version, 5);
 }
 
 // -------------------------------------------------------------- lifecycle
@@ -428,7 +428,7 @@ fn legacy_units_without_a_token_stay_readable<E: Target>() {
     let report = import(&target, &export(&src).unwrap()).unwrap();
     assert_eq!(report.tokens, 0);
     assert_eq!(target.public_id(carried).unwrap(), None);
-    assert_eq!(layer_version(&target), 1, "no token, no layer 3");
+    assert_eq!(layer_version(&target), 5, "no token, but units: the layer of the live counts");
     clean(&target);
     db.close().unwrap();
     // Reopened, mixed with a unit that has one.
@@ -472,11 +472,11 @@ fn legacy_directory_written_before_tokens_opens_and_verifies() {
     assert_eq!(db.public_id(unit).unwrap(), None);
     assert_eq!(layer_version(&db), 2);
     clean(&db);
-    // New units on top of it get tokens (the mark goes 2 to 3); the old one still has none.
+    // New units on top of it get tokens (the mark goes 2 to 5: a token needs 3, the live count of its type 5); the old one still has none.
     let (fresh, token) = issue(&db, b"after");
     assert_eq!(db.resolve_public_id(&token).unwrap(), Some(fresh));
     assert_eq!(db.public_id(unit).unwrap(), None);
-    assert_eq!(layer_version(&db), 3);
+    assert_eq!(layer_version(&db), 5);
     clean(&db);
 }
 
@@ -631,7 +631,7 @@ fn export_carries_tokens_and_import_restores_them<E: Target>() {
     assert_eq!(target.public_id(untokened).unwrap(), None);
     assert_eq!(target.resolve_public_id(&tgone).unwrap(), None);
     assert_eq!(token_records(&target), (2, 2));
-    assert_eq!(layer_version(&target), 3);
+    assert_eq!(layer_version(&target), 5);
     clean(&target);
     // The exported bytes are the same again, and a unit made afterwards gets
     // a token that collides with none of them.
@@ -826,6 +826,9 @@ fn build_fixture<E: Target>(disk: &SimVfs) -> PublicId {
     plain(&db, b"plain");
     let (third, _) = issue(&db, b"gone");
     delete(&db, third);
+    // The committed directory was written before layer 5 (no live-unit
+    // counts, mark 3): the build undoes what this layer adds.
+    to_legacy(&db, 3);
     db.close().unwrap();
     token
 }
@@ -1201,7 +1204,8 @@ mod stored {
         for lowered in [1, 2] {
             let v = LayerMeta { layer_version: lowered, ..mark.clone() }.encode().unwrap();
             put(&db, &mark_key(), v);
-            assert_eq!(rules(&db), vec!["UNIT-44"], "mark {lowered}");
+            // The live-unit counts of the same database are under that mark too (UNIT-48).
+            assert_eq!(rules(&db), vec!["UNIT-48", "UNIT-44"], "mark {lowered}");
         }
         put(&db, &mark_key(), mark.encode().unwrap());
         clean(&db);

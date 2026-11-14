@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use harness::units::{Target, open_units, raw};
+use harness::units::{Target, open_units, raw, to_legacy};
 use kerno_core::contract::Options;
 use kerno_storage::KernoDb;
 use kerno_testkit::sha256;
@@ -45,6 +45,9 @@ fn open<E: Target>() -> UnitDb<E> {
     open_units::<E>(SimVfs::new(5).as_vfs(), &cfg(1)).expect("open")
 }
 
+/// `n` units of one type, left as a build before layer 5 left them (no
+/// live-unit counts, mark 1): these tests are about the adjacency counts of
+/// layer 4 and read the mark that a relation raises.
 fn units<E: Target>(db: &UnitDb<E>, n: usize) -> Vec<UnitId> {
     let mut cs = db.begin_changeset(ChangeMeta::default()).unwrap();
     let ids = (0..n)
@@ -54,6 +57,7 @@ fn units<E: Target>(db: &UnitDb<E>, n: usize) -> Vec<UnitId> {
         })
         .collect();
     cs.commit().unwrap();
+    to_legacy(db, 1);
     ids
 }
 
@@ -557,7 +561,8 @@ fn export_import_keeps_the_counts<E: Target>() {
     let target = open_units::<E>(SimVfs::new(6).as_vfs(), &cfg(100)).unwrap();
     kerno_units::import::import(&target, &bytes).unwrap();
     assert_eq!(count_records(&target), count_records(&src));
-    assert_eq!(layer_version(&target), 4);
+    // The import writes the live counts of its units too: layer 5, where the source stayed at 4.
+    assert_eq!(layer_version(&target), 5);
     clean(&target, "imported");
     assert_eq!(kerno_units::export::export(&target).unwrap(), bytes);
 }

@@ -154,6 +154,12 @@ pub enum CrossRule {
     Unit45,
     /// Count records in a database whose layer mark is below version 4.
     Unit46,
+    /// A live-unit count record (`0x73`) that disagrees with the `Active`
+    /// heads of its unit type (`units-v5.md`, K2).
+    Unit47,
+    /// Live-unit count records in a database whose layer mark is below
+    /// version 5.
+    Unit48,
 }
 
 impl CrossRule {
@@ -388,6 +394,9 @@ struct State {
     /// Adjacency count records that decode, by `(unit, direction, type)`.
     rel_counts: BTreeMap<(UnitId, u8, String), u64>,
     first_count_key: Option<Vec<u8>>,
+    /// Live-unit count records that decode, by unit type.
+    type_counts: BTreeMap<String, u64>,
+    first_type_count_key: Option<Vec<u8>>,
 }
 
 fn key_of(k: Key) -> Vec<u8> {
@@ -508,6 +517,16 @@ impl State {
             match crate::adj_count::decode_record(&k, &v) {
                 Ok(c) => {
                     self.rel_counts.insert((c.unit, crate::adj_count::dir_byte(c.dir), c.relation_type), c.count);
+                }
+                Err(e) => self.decode_error(k, e),
+            }
+            return;
+        }
+        if k.first() == Some(&crate::type_count::TAG_TYPE_COUNT) {
+            self.first_type_count_key.get_or_insert_with(|| k.clone());
+            match crate::type_count::decode_record(&k, &v) {
+                Ok((unit_type, count)) => {
+                    self.type_counts.insert(unit_type, count);
                 }
                 Err(e) => self.decode_error(k, e),
             }
@@ -668,6 +687,7 @@ impl State {
         self.check_revision_provenance();
         self.check_relations();
         self.check_rel_counts();
+        self.check_type_counts();
         self.check_index();
         self.check_type_index();
         self.check_public_ids();
@@ -950,6 +970,47 @@ impl State {
             }
         }
         self.rel_counts = counts;
+    }
+
+    /// UNIT-47 and UNIT-48 (K2): every live-unit count record equals the
+    /// number of `Active` heads of its unit type, and exists only in a
+    /// database whose mark is at layer 5. A type with active units and no
+    /// record is not a finding: a database written before layer 5 has none
+    /// (`type_count.rs`). The comparison is with the heads, not with the
+    /// index entries, because the index may be stale or unbuilt; it is
+    /// skipped while a head does not decode, since that unit's type is
+    /// unknown.
+    fn check_type_counts(&mut self) {
+        if let (Some(first), Some(mark)) = (&self.first_type_count_key, &self.mark)
+            && mark.layer_version < crate::codec::LAYER_VERSION_TYPE_COUNTS
+        {
+            let first = first.clone();
+            self.cross(
+                CrossRule::Unit48,
+                first,
+                "live-unit count records in a database whose layer mark is below 5".into(),
+            );
+        }
+        if !self.bad_heads.is_empty() {
+            return;
+        }
+        let mut actual: BTreeMap<&str, u64> = BTreeMap::new();
+        for h in self.heads.values().filter(|h| h.lifecycle == Lifecycle::Active) {
+            *actual.entry(h.unit_type.as_str()).or_insert(0) += 1;
+        }
+        let found: Vec<(String, u64, u64)> = self
+            .type_counts
+            .iter()
+            .map(|(t, want)| (t.clone(), *want, actual.get(t.as_str()).copied().unwrap_or(0)))
+            .filter(|(_, want, got)| want != got)
+            .collect();
+        for (t, want, got) in found {
+            self.cross(
+                CrossRule::Unit47,
+                crate::type_count::count_key(&t),
+                format!("count record of a unit type says {want} active units, the store has {got}"),
+            );
+        }
     }
 
     fn check_mark(&mut self) {
