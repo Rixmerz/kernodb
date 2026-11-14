@@ -48,6 +48,7 @@ crates/kerno-storage/   storage engine: leveled LSM tree on format v1, WAL, MANI
 crates/kerno-testkit/   test kit: Vfs with crash and failure simulation, shared test suites and a reference engine
 crates/kerno-units/     units layer over the engine: units, revisions, relations, indexes, planner and derived data
 crates/kerno-mcp/       MCP server that gives an AI agent a Kerno database as long-term memory (see crates/kerno-mcp/README.md)
+crates/kerno-cli/       `kerno`, an administration command-line tool for any Kerno database directory (see crates/kerno-cli/README.md)
 examples/               agent-memory: an example that uses only the public API; it is outside the workspace
 spikes/                 M0 prototypes and benchmarks; not the engine, and their formats are not frozen, so do not create databases with them
 docs/                   architecture, ADRs, file format, security, testing and roadmap
