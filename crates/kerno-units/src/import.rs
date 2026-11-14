@@ -210,8 +210,7 @@ fn write_relation<E: TxnEngine>(cs: &mut ChangeSet<'_, E>, r: &Rel) -> Result<()
         Write::Put(key(out)?, Adjacency { other: r.to }.encode()),
         Write::Put(key(inn)?, Adjacency { other: r.from }.encode()),
     ];
-    cs.adjust_count(r.from, crate::types::Direction::Out, ty, 1)?;
-    cs.adjust_count(r.to, crate::types::Direction::In, ty, 1)?;
+    cs.adjust_counts(r.from, r.to, ty, 1)?;
     for w in &writes {
         cs.write(w)?;
     }
