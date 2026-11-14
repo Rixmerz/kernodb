@@ -45,9 +45,9 @@
 //! * **Bounded** by size and age ([`CacheConfig`]): at most `max_entries`
 //!   entries and `max_bytes` (estimated) of results. An entry older than
 //!   `max_age` is never served; it is dropped when the store next creates an
-//!   entry, changes its bounds, or is looked up under its fingerprint. Until
-//!   then it can stay in memory, idle (see the Stage 6 closure, H-5). The
-//!   oldest go first.
+//!   entry, changes its bounds, is looked up under its fingerprint, or is
+//!   read through `stats` or `records` (Stage 6 closure, H-5). The oldest go
+//!   first.
 //! * **Admission** (E6-04b): the planner stores an answer only if
 //!   [`ResultCache::worth_storing`] says so. One entry fits per query shape,
 //!   so a query of the same shape and other literals replaces the entry; an
@@ -1172,7 +1172,9 @@ impl ResultCache {
 
     /// The counters, with the state of the bounds.
     pub fn stats(&self) -> CacheStats {
-        let st = self.lock();
+        let mut st = self.lock();
+        let now = st.clock.now();
+        st.prune_entries(now);
         CacheStats { enabled: self.enabled(), entries: st.entries.len(), bytes: st.bytes, ..st.stats }
     }
 
@@ -1180,6 +1182,7 @@ impl ResultCache {
     pub fn records(&self) -> Vec<TransitionRecord> {
         let mut st = self.lock();
         let now = st.clock.now();
+        st.prune_entries(now);
         st.prune_log(now);
         st.log.iter().copied().collect()
     }
@@ -1572,6 +1575,23 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_entry_is_gone_after_stats_and_after_records() {
+        let (c, clock) = on();
+        c.set_config(CacheConfig { max_age: Duration::from_micros(100), ..CacheConfig::default() }).unwrap();
+        c.create(entry_for(fp("a"), deps(10))).unwrap();
+        assert_eq!(c.stats().entries, 1, "within its age");
+        // Past its age, with no lookup and no new entry: reading the stats drops it.
+        clock.set(Timestamp(T0.0 + 101));
+        let s = c.stats();
+        assert_eq!((s.entries, s.bytes, s.evicted), (0, 0, 1));
+        // The same through `records`.
+        c.create(entry_for(fp("b"), deps(10))).unwrap();
+        clock.set(Timestamp(T0.0 + 300));
+        let evictions: Vec<_> = c.records().iter().map(|r| r.transition).collect();
+        assert_eq!(evictions, vec![Transition::Deleted { reason: DeleteReason::EvictedByAge }]);
+    }
+
+    #[test]
     fn the_log_is_bounded_by_size_and_age() {
         let (c, clock) = on();
         c.set_config(CacheConfig { max_log_records: 3, max_age: Duration::from_micros(100), ..CacheConfig::default() })
@@ -1585,9 +1605,10 @@ mod tests {
         assert_eq!(records.len(), 3, "at most max_log_records");
         assert!(records.iter().all(|r| r.transition == Transition::Used));
         assert!(c.stats().log_evicted >= 4);
-        // Past the age, the log empties on read.
+        // Past the age, the log empties on read, and the entry that aged with
+        // it is dropped by the same read: its eviction is the one record left.
         clock.set(Timestamp(T0.0 + 1000));
-        assert!(c.records().is_empty());
+        assert_eq!(kinds(&c), vec![Transition::Deleted { reason: DeleteReason::EvictedByAge }]);
     }
 
     #[test]
