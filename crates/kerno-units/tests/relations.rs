@@ -637,7 +637,9 @@ fn one_adjacency_entry_missing<E: TxnEngine>(filler: usize) {
         if filler > 0 {
             let fallback = got.fallback.expect("a large store reaches the adjacency path and falls back");
             assert_eq!(fallback.abandoned, PlanPath::Adjacency, "{name}");
-            assert_eq!(fallback.cause, FallbackCause::Invalid(Violation::Unmirrored), "{name}");
+            // K5: `get_relation` checks both adjacency entries, so the read
+            // refuses before the planner's mirror check is reached.
+            assert_eq!(fallback.cause, FallbackCause::Corrupt, "{name}");
         }
 
         let (unit, dir) = gone;

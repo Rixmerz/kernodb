@@ -876,6 +876,31 @@ impl<E: Engine> UnitSnapshot<E> {
         Ok(out)
     }
 
+    /// K4: the member agrees with its unit's head and `REV_META`, the rules
+    /// of `verify_units` UNIT-33 as reads. A mismatch is corruption.
+    fn check_member(&self, seq: CommitSeq, ordinal: usize, m: &CsMember) -> Result<(), UnitError> {
+        let (unit, rev) = (m.unit, m.rev_no);
+        let at = format!("CS_MEMBER {seq}/{ordinal}");
+        let get = |k: &[u8]| self.snap.get(k);
+        let Some(head) = read_head(&get, unit)? else {
+            return Err(corruption(format!("{at}: names unknown unit {unit}")));
+        };
+        if rev > head.head_rev {
+            return Err(corruption(format!("{at}: names unit {unit} rev {rev} above head {}", head.head_rev)));
+        }
+        if rev < head.oldest_rev {
+            return Ok(()); // pruned by retention or by policy None
+        }
+        let meta = read_meta(&get, unit, rev)?;
+        if meta.commit_seq != seq || meta.kind != m.kind {
+            return Err(corruption(format!(
+                "{at}: ({unit}, {rev}, {:?}) disagrees with REV_META (commit_seq {}, {:?})",
+                m.kind, meta.commit_seq, meta.kind
+            )));
+        }
+        Ok(())
+    }
+
     fn change_set_info(&self, seq: CommitSeq, raw: &[u8]) -> Result<ChangeSetInfo, UnitError> {
         let rec = ChangeSetRecord::decode_upto(raw, crate::codec::MAX_LAYER_VERSION)
             .map_err(|e| context(e, &format!("CHANGESET {seq}")))?;
@@ -897,6 +922,12 @@ impl<E: Engine> UnitSnapshot<E> {
                 return Err(corruption(format!("CHANGESET {seq}: CS_MEMBER ordinal {i} is missing")));
             }
             let m = CsMember::decode(&v).map_err(|e| context(e, &format!("CS_MEMBER {seq}/{i}")))?;
+            // K4: an Application member names a revision this change set wrote
+            // (UNIT-33). Retention members name the first retained revision,
+            // so only the verifier's other direction applies to them.
+            if rec.purpose == Purpose::Application {
+                self.check_member(seq, i, &m)?;
+            }
             members.push(ChangeSetMember { revision: RevisionId { unit: m.unit, rev: m.rev_no }, kind: m.kind });
         }
         let reason = match String::from_utf8(rec.reason) {

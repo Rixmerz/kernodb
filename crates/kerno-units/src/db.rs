@@ -819,6 +819,39 @@ impl<E: Engine> UnitSnapshot<E> {
             return Ok(None);
         };
         let record = RelationRecord::decode(&raw).map_err(|e| context(e, &format!("REL {id}")))?;
+        // K5 (UNIT-36): the record is consistent with the snapshot, its two
+        // ends are Active units, and both adjacency entries exist. Two head
+        // reads and two entry reads per call.
+        if record.created_seq.0 > self.snap.seq() {
+            return Err(corruption(format!(
+                "relation {id}: created_seq {} after the snapshot {}",
+                record.created_seq,
+                self.snap.seq()
+            )));
+        }
+        for unit in [record.from, record.to] {
+            let get = |k: &[u8]| self.snap.get(k);
+            match crate::history::read_head(&get, unit)? {
+                Some(h) if h.lifecycle == Lifecycle::Active => {}
+                Some(h) => return Err(corruption(format!("relation {id}: unit {unit} is {:?}", h.lifecycle))),
+                None => return Err(corruption(format!("relation {id}: unit {unit} does not exist"))),
+            }
+        }
+        let (out_key, in_key) = (
+            Key::RelationOut { unit: record.from, relation_type: record.relation_type.clone(), edge: id },
+            Key::RelationIn { unit: record.to, relation_type: record.relation_type.clone(), edge: id },
+        );
+        for (side, k, other) in [("REL_OUT", out_key, record.to), ("REL_IN", in_key, record.from)] {
+            let ok = match self.snap.get(&key(k)?)? {
+                Some(v) => {
+                    Adjacency::decode(&v).map_err(|e| context(e, &format!("{side} entry of {id}")))?.other == other
+                }
+                None => false,
+            };
+            if !ok {
+                return Err(corruption(format!("relation {id}: {side} entry missing or wrong")));
+            }
+        }
         Ok(Some(Relation::new(id, record)))
     }
 
