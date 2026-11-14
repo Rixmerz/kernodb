@@ -445,7 +445,6 @@ fn wrong_value<E: TxnEngine>(fx: &Fixture<E>) -> Patch {
 }
 
 fn damages<E: TxnEngine>() -> Vec<Damage<E>> {
-    let unmirrored = Caught::Hop(FallbackCause::Invalid(Violation::Unmirrored));
     let corrupt = Caught::Hop(FallbackCause::Corrupt);
     let inconsistent = Caught::Planner(Unusable::AdjacencyInconsistent);
     vec![
@@ -454,7 +453,9 @@ fn damages<E: TxnEngine>() -> Vec<Damage<E>> {
             patch: |fx| vec![(in_key(fx.u[1], "t", fx.r[0]), None)],
             changes_data: false,
             small: inconsistent,
-            large: unmirrored,
+            // K5: `get_relation` now checks both adjacency entries of the
+            // relation it opens, before the mirror check is reached.
+            large: corrupt,
         },
         Damage {
             name: "missing entry: the followed side, seen from the other end",
@@ -469,8 +470,9 @@ fn damages<E: TxnEngine>() -> Vec<Damage<E>> {
             name: "missing entry: a mirror that names another unit",
             patch: |fx| vec![(in_key(fx.u[1], "t", fx.r[0]), entry(fx.u[4]))],
             changes_data: false,
-            small: unmirrored,
-            large: unmirrored,
+            // K5: `get_relation` catches a wrong entry before the mirror check.
+            small: corrupt,
+            large: corrupt,
         },
         Damage {
             name: "extra entry without a record",
@@ -505,8 +507,9 @@ fn damages<E: TxnEngine>() -> Vec<Damage<E>> {
                 vec![(rel_key(fx.r[2]), record(fx.u[1], fx.u[3], "t", seq))]
             },
             changes_data: true,
-            small: Caught::Hop(FallbackCause::Invalid(Violation::BeyondSnapshot)),
-            large: Caught::Hop(FallbackCause::Invalid(Violation::BeyondSnapshot)),
+            // K5: `get_relation` checks `created_seq` before the hop check.
+            small: corrupt,
+            large: corrupt,
         },
         Damage {
             name: "stale index: entries of a relation deleted since",
