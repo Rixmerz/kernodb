@@ -566,7 +566,7 @@ impl<E: TxnEngine> UnitDb<E> {
             layer_version,
             derived_ops: 0,
             token_ops: 0,
-            count_ops: 0,
+            count_live: BTreeSet::new(),
             members: Vec::new(),
             relation_ops: 0,
             touched: BTreeSet::new(),
@@ -985,9 +985,10 @@ pub struct ChangeSet<'db, E: TxnEngine + 'db> {
     /// Public id records written so far (ADR-0005): they raise the mark to
     /// layer version 3 and always travel with a member.
     pub(crate) token_ops: usize,
-    /// Adjacency count records written so far (P1): they raise the mark to
-    /// layer version 4.
-    pub(crate) count_ops: usize,
+    /// Keys of the adjacency count records this change set leaves written
+    /// (P1): any one raises the mark to layer version 4; a record removed
+    /// again does not count.
+    pub(crate) count_live: BTreeSet<Vec<u8>>,
     members: Vec<(RevisionId, RevisionKind)>,
     /// Relations created or deleted so far (E4-02): they are not members, but
     /// they count against `max_changeset_ops` and make the change set non-empty.
@@ -1516,8 +1517,7 @@ impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
         ];
         // Counts before the entries: a missing record is built from the
         // entries that exist, and the new ones are not written yet.
-        self.adjust_count(from, Direction::Out, relation_type, 1)?;
-        self.adjust_count(to, Direction::In, relation_type, 1)?;
+        self.adjust_counts(from, to, relation_type, 1)?;
         self.apply_relation_writes(&writes)?;
         Ok(edge)
     }
@@ -1538,8 +1538,7 @@ impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
             Write::Delete(key(Key::RelationOut { unit: r.from, relation_type: t(), edge })?),
             Write::Delete(key(Key::RelationIn { unit: r.to, relation_type: t(), edge })?),
         ];
-        self.adjust_count(r.from, Direction::Out, &r.relation_type, -1)?;
-        self.adjust_count(r.to, Direction::In, &r.relation_type, -1)?;
+        self.adjust_counts(r.from, r.to, &r.relation_type, -1)?;
         self.apply_relation_writes(&writes)
     }
 
@@ -1602,7 +1601,7 @@ impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
         });
         // The mark goes to version 2 in the transaction of the first derived
         // record, and no writer lowers it (ADR-0020 §S3.4, §S3.5).
-        let wants = if self.count_ops > 0 {
+        let wants = if !self.count_live.is_empty() {
             LAYER_VERSION_REL_COUNTS
         } else if self.token_ops > 0 {
             LAYER_VERSION_PUBLIC_IDS

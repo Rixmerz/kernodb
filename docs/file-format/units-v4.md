@@ -98,7 +98,7 @@ Marcas de capa. La columna «Lector» es el `layer_version` máximo que conoce e
 
 ## 7. Límites (normativo: lo que el conteo no ve)
 
-1. **Base escrita antes de la capa 4.** Sus relaciones no tienen conteo hasta que se crea o borra una relación de ese `(unidad, dirección, tipo)`. Hasta entonces la lectura se comporta como antes: una entrada perdida **sigue siendo invisible** desde su extremo. No se escribe nada al abrir (I-18), así que no hay migración en bloque; es decisión de diseño, y una migración tendría que recorrer todas las relaciones.
+1. **Base escrita antes de la capa 4.** Sus relaciones no tienen conteo hasta que se crea o borra una relación de ese `(unidad, dirección, tipo)`. Hasta entonces la lectura se comporta como antes: una entrada perdida **sigue siendo invisible** desde su extremo. Cuando se crea el primer conteo de una unidad antigua, una entrada ya perdida se cuenta como ausente, de modo que esa pérdida anterior sigue invisible desde ese extremo después. No se escribe nada al abrir (I-18), así que no hay migración en bloque; es decisión de diseño, y una migración tendría que recorrer todas las relaciones.
 2. **Doble daño.** Una entrada perdida **junto con** su registro de conteo, o un conteo reescrito para coincidir con la entrada perdida. `verify_units` ve la entrada que falta (UNIT-36) pero no que el conteo desapareció con ella.
 3. **Un registro de conteo perdido** con sus entradas intactas no es hallazgo (es el caso 1).
 4. Un daño dentro del valor de una entrada lo detecta la comprobación contra su `REL`, como antes.

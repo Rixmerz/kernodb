@@ -93,6 +93,10 @@ fn layer_version<E: Target>(db: &UnitDb<E>) -> u32 {
     LayerMeta::decode_upto(&mark, MAX_LAYER_VERSION).unwrap().layer_version
 }
 
+fn count_key(unit: UnitId, dir: Direction, ty: &str) -> Vec<u8> {
+    record(unit, dir, ty, 1).0
+}
+
 fn count_records<E: Target>(db: &UnitDb<E>) -> BTreeMap<Vec<u8>, Vec<u8>> {
     raw(db).into_iter().filter(|(k, _)| k[0] == 0x72).collect()
 }
@@ -196,6 +200,107 @@ fn a_refused_create_leaves_no_count<E: Target>() {
     }
     assert_eq!(count_records(&db).len(), 2, "only the counts of the one relation written");
     clean(&db, "after a refused create and a valid write");
+}
+
+/// Damages the count record of `(unit, In, ty)`: a reserved flag set, so the
+/// writer's read of it fails.
+fn damage_in_count<E: Target>(db: &UnitDb<E>, unit: UnitId, ty: &str) {
+    let (k, mut v) = record(unit, Direction::In, ty, 1);
+    v[1] = 1;
+    put_all(db, vec![(k, Some(v))]);
+}
+
+/// One change set: the refused relation change `refused`, then an unrelated
+/// valid create, then commit. Nothing the refused call did may survive.
+fn refused_then_valid<E: Target>(db: &UnitDb<E>, u: &[UnitId], refused: impl FnOnce(&mut ChangeSet<'_, E>)) {
+    let mut cs = db.begin_changeset(ChangeMeta::default()).unwrap();
+    refused(&mut cs);
+    cs.create_relation(u[2], u[0], "other", RelationProvenance::Declared).unwrap();
+    cs.commit().unwrap();
+}
+
+fn out_count_of_u0<E: Target>(db: &UnitDb<E>, u0: UnitId) -> Option<Vec<u8>> {
+    count_records(db).get(&count_key(u0, Direction::Out, "cites")).cloned()
+}
+
+/// F1: a create refused by a damaged count record at the `to` end writes
+/// nothing at the `from` end (here with two relations already at `from`).
+fn a_refused_create_leaves_the_other_end_alone<E: Target>() {
+    let db = open::<E>();
+    let u = units(&db, 3);
+    relate(&db, u[0], u[1], "cites");
+    relate(&db, u[0], u[2], "cites");
+    damage_in_count(&db, u[1], "cites");
+    let before = out_count_of_u0(&db, u[0]);
+    assert_eq!(before, Some(record(u[0], Direction::Out, "cites", 2).1));
+    refused_then_valid(&db, &u, |cs| {
+        assert!(cs.create_relation(u[0], u[1], "cites", RelationProvenance::Declared).is_err());
+    });
+    assert_eq!(out_count_of_u0(&db, u[0]), before, "count of (u0, Out, cites) unchanged");
+    let snap = db.snapshot().unwrap();
+    assert_eq!(snap.relations_of(u[0], Direction::Out, None).expect("u0 reads").len(), 2);
+}
+
+/// F1, single-relation case: `from` has no relation yet, so no record may
+/// appear for it.
+fn a_refused_create_writes_no_first_count<E: Target>() {
+    let db = open::<E>();
+    let u = units(&db, 3);
+    relate(&db, u[2], u[1], "cites");
+    damage_in_count(&db, u[1], "cites");
+    refused_then_valid(&db, &u, |cs| {
+        assert!(cs.create_relation(u[0], u[1], "cites", RelationProvenance::Declared).is_err());
+    });
+    assert_eq!(out_count_of_u0(&db, u[0]), None, "no count record for u0");
+    let snap = db.snapshot().unwrap();
+    assert_eq!(snap.relations_of(u[0], Direction::Out, None).expect("u0 reads").len(), 0);
+}
+
+/// F1: same for a refused delete, with two relations at `from` (2 must not
+/// become 1).
+fn a_refused_delete_leaves_the_other_end_alone<E: Target>() {
+    let db = open::<E>();
+    let u = units(&db, 3);
+    let edge = relate(&db, u[0], u[1], "cites");
+    relate(&db, u[0], u[2], "cites");
+    damage_in_count(&db, u[1], "cites");
+    let before = out_count_of_u0(&db, u[0]);
+    assert_eq!(before, Some(record(u[0], Direction::Out, "cites", 2).1));
+    refused_then_valid(&db, &u, |cs| assert!(cs.delete_relation(edge).is_err()));
+    assert_eq!(out_count_of_u0(&db, u[0]), before, "count of (u0, Out, cites) unchanged");
+    let snap = db.snapshot().unwrap();
+    assert_eq!(snap.relations_of(u[0], Direction::Out, None).expect("u0 reads").len(), 2);
+}
+
+/// F1, single-relation case of the delete: the record of `from` must not be
+/// removed (u0 would read as a legacy unit).
+fn a_refused_delete_keeps_the_only_count<E: Target>() {
+    let db = open::<E>();
+    let u = units(&db, 3);
+    let edge = relate(&db, u[0], u[1], "cites");
+    damage_in_count(&db, u[1], "cites");
+    let before = out_count_of_u0(&db, u[0]);
+    assert_eq!(before, Some(record(u[0], Direction::Out, "cites", 1).1));
+    refused_then_valid(&db, &u, |cs| assert!(cs.delete_relation(edge).is_err()));
+    assert_eq!(out_count_of_u0(&db, u[0]), before, "the record of u0 is still there");
+    let snap = db.snapshot().unwrap();
+    assert_eq!(snap.relations_of(u[0], Direction::Out, None).expect("u0 reads").len(), 1);
+}
+
+/// F2: a record written and removed in one change set leaves the mark alone;
+/// one that stays raises it to 4.
+fn the_mark_rises_only_for_a_record_that_stays<E: Target>() {
+    let db = open::<E>();
+    let u = units(&db, 2);
+    assert_eq!(layer_version(&db), 1);
+    let mut cs = db.begin_changeset(ChangeMeta::default()).unwrap();
+    let edge = cs.create_relation(u[0], u[1], "cites", RelationProvenance::Declared).unwrap();
+    cs.delete_relation(edge).unwrap();
+    cs.commit().unwrap();
+    assert!(count_records(&db).is_empty());
+    assert_eq!(layer_version(&db), 1, "no 0x72 record committed, mark unchanged");
+    relate(&db, u[0], u[1], "cites");
+    assert_eq!(layer_version(&db), 4);
 }
 
 // ---------------------------------------------------------------- K1
@@ -685,6 +790,26 @@ macro_rules! engines {
             #[test]
             fn a_refused_create_leaves_no_count() {
                 super::a_refused_create_leaves_no_count::<E>();
+            }
+            #[test]
+            fn a_refused_create_leaves_the_other_end_alone() {
+                super::a_refused_create_leaves_the_other_end_alone::<E>();
+            }
+            #[test]
+            fn a_refused_create_writes_no_first_count() {
+                super::a_refused_create_writes_no_first_count::<E>();
+            }
+            #[test]
+            fn a_refused_delete_leaves_the_other_end_alone() {
+                super::a_refused_delete_leaves_the_other_end_alone::<E>();
+            }
+            #[test]
+            fn a_refused_delete_keeps_the_only_count() {
+                super::a_refused_delete_keeps_the_only_count::<E>();
+            }
+            #[test]
+            fn the_mark_rises_only_for_a_record_that_stays() {
+                super::the_mark_rises_only_for_a_record_that_stays::<E>();
             }
             #[test]
             fn export_import_keeps_the_counts() {
