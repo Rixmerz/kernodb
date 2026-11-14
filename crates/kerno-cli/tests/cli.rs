@@ -263,6 +263,17 @@ fn a_wrong_command_line_is_one_line_on_stderr_and_exit_2() {
 }
 
 #[test]
+fn an_argument_that_is_not_unicode_is_a_usage_error_not_a_panic() {
+    use std::os::unix::ffi::OsStrExt;
+    let bad = std::ffi::OsStr::from_bytes(b"/tmp/\xff");
+    let o = Command::new(env!("CARGO_BIN_EXE_kerno")).arg(bad).arg("stats").output().unwrap();
+    let err = String::from_utf8(o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(o.stdout.is_empty());
+    assert!(err.starts_with("kerno: ") && err.trim_end().lines().count() == 1, "{err:?}");
+}
+
+#[test]
 fn a_failure_is_exit_1_and_creates_nothing() {
     let t = TempDir::new();
     let fx = build(&t.db(), true);
@@ -464,6 +475,27 @@ fn get_prints_text_as_text_and_binary_as_hex_with_its_length() {
     assert_eq!(by_token["id"], fx.note_a.to_string());
     assert_eq!(by_token["public_id"], fx.public_a);
     assert_eq!(by_token["payload"]["text"], "alpha two");
+}
+
+#[test]
+fn history_pages_through_more_revisions_than_one_page_holds() {
+    let t = TempDir::new();
+    let db = open_units(&t.db(), None);
+    let mut cs = db.begin_changeset(ChangeMeta::default()).unwrap();
+    let id = cs.create(new_unit("note", b"v1")).unwrap();
+    cs.commit().unwrap();
+    // One page is 1000 revisions: 1005 make a full page and a short one.
+    for n in 2..=1005 {
+        let mut cs = db.begin_changeset(ChangeMeta::default()).unwrap();
+        cs.update(id, UnitUpdate { payload: format!("v{n}").into_bytes(), schema_version: None, metadata: None }, None)
+            .unwrap();
+        cs.commit().unwrap();
+    }
+    close_and_wait(db, &t.db());
+    let json = json_of(&t.db(), &["history", &id.to_string()]);
+    let revs: Vec<u64> =
+        json["revisions"].as_array().unwrap().iter().map(|r| r["revision"].as_u64().unwrap()).collect();
+    assert_eq!(revs, (1..=1005).collect::<Vec<u64>>());
 }
 
 #[test]
