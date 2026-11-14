@@ -6,6 +6,7 @@ members = [
     "crates/kerno-storage",
     "crates/kerno-units",
     "crates/kerno-mcp",
+    "crates/kerno-cli",
     "spikes/storage/spike-core",
     "spikes/storage/spike-btree",
     "spikes/storage/spike-lsm",
