@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use harness::units::{Dump, Target, open_units, raw};
+use harness::units::{Dump, Target, open_units, raw, to_legacy, try_to_legacy};
 use kerno_core::contract::{Options, Snapshot};
 use kerno_storage::KernoDb;
 use kerno_testkit::emulated::Emulated;
@@ -879,10 +879,10 @@ fn layer1_reader_refuses_derived_fixture<E: Target>() {
     let mark = pairs.iter().find(|(k, _)| k == &Key::LayerMeta { name: "layer".into() }.encode().unwrap()).unwrap();
     // The reader of layer 1 reads the mark first and refuses it: UNIT-16, with the version found.
     let e = LayerMeta::decode(&mark.1).unwrap_err();
-    assert_eq!((e.rule, e.found_layer_version), (UnitRule::Unit16, Some(2)));
+    assert_eq!((e.rule, e.found_layer_version), (UnitRule::Unit16, Some(5)));
     assert_eq!(e.class(), ErrorClass::IncompatibleLayer);
     let as_error: UnitError = e.into();
-    assert!(matches!(as_error, UnitError::IncompatibleLayer { found: 2, supported: 1 }), "{as_error:?}");
+    assert!(matches!(as_error, UnitError::IncompatibleLayer { found: 5, supported: 1 }), "{as_error:?}");
     assert_eq!(LAYER_VERSION, 1);
     // And every other derived record is unknown to it: nothing is misread.
     let mut derived = 0;
@@ -901,7 +901,7 @@ fn layer1_reader_refuses_derived_fixture<E: Target>() {
     }
     assert_eq!(derived, 3);
     // This build reads the mark.
-    assert_eq!(LayerMeta::decode_upto(&mark.1, MAX_LAYER_VERSION).unwrap().layer_version, 2);
+    assert_eq!(LayerMeta::decode_upto(&mark.1, MAX_LAYER_VERSION).unwrap().layer_version, 5);
     db.close().unwrap();
 }
 
@@ -914,12 +914,13 @@ fn a_database_without_vectors_stays_at_version_1<E: Target>() {
     edit(&dd, u, b"y");
     dd.close().unwrap();
     let db = open_db::<E>(&disk);
-    assert_eq!(mark_version(&db), Some(1));
+    assert_eq!(mark_version(&db), Some(5));
     let mark = get_raw(&db, &Key::LayerMeta { name: "layer".into() }.encode().unwrap()).unwrap();
-    assert_eq!(LayerMeta::decode(&mark).unwrap().layer_version, 1, "the layer 1 reader accepts it");
+    // A layer 1 reader no longer opens it: the first unit raised the mark to the layer of the live counts.
+    assert_eq!(LayerMeta::decode_upto(&mark, MAX_LAYER_VERSION).unwrap().layer_version, 5);
     assert_eq!(derived_keys(&db), 0);
     db.set_policy("doc", HistoryPolicy::Audit, ChangeMeta::default()).unwrap();
-    assert_eq!(mark_version(&db), Some(1), "no vector: still version 1");
+    assert_eq!(mark_version(&db), Some(5), "no vector: still the layer of the live counts");
     db.close().unwrap();
 }
 
@@ -951,13 +952,19 @@ fn sweep_cfg() -> UnitConfig {
 
 /// Opens, writes `steps` and returns on the first error (the crash).
 fn first_vector_scenario<E: Target>(disk: &SimVfs) -> Option<()> {
+    // The unit comes from a store as a build before layer 5 left it (mark 1,
+    // no live-unit counts), so the vector is what raises the mark, to 2.
+    let db = open_units::<E>(disk.as_vfs(), &sweep_cfg()).ok()?;
+    let (u, _) = db
+        .create_unit(
+            NewUnit { unit_type: "doc".into(), schema_version: 1, metadata: vec![], payload: b"hello".to_vec() },
+            ChangeMeta::default(),
+        )
+        .ok()?;
+    try_to_legacy(&db, 1).ok()?;
+    db.close().ok()?;
     let db = open_units::<E>(disk.as_vfs(), &sweep_cfg()).ok()?;
     let (dd, _) = DerivedDb::open_persisted(db).ok()?;
-    let mut cs = dd.begin_changeset(ChangeMeta::default()).ok()?;
-    let u = cs
-        .create(NewUnit { unit_type: "doc".into(), schema_version: 1, metadata: vec![], payload: b"hello".to_vec() })
-        .ok()?;
-    cs.commit().ok()?;
     dd.build_vector(u, &recipe(1, "model-a"), ChangeMeta::default(), &vcompute).ok()?;
     dd.close().ok()
 }
@@ -973,7 +980,8 @@ fn check_mark_atomic<E: Target>(image: &SimVfs, ctx: &str) {
     let n = [TAG_DERIVED_DESC, TAG_DERIVED_VEC, TAG_DERIVED_SRC].map(|t| scan_tag(&db, t).len());
     let mark = mark_version(&db);
     match n {
-        [0, 0, 0] => assert!(matches!(mark, None | Some(1)), "{ctx}: no derived key but the mark is {mark:?}"),
+        // 5 only between the unit's own commit and the undo that leaves it as before layer 5.
+        [0, 0, 0] => assert!(matches!(mark, None | Some(1 | 5)), "{ctx}: no derived key but the mark is {mark:?}"),
         [1, 1, 1] => assert_eq!(mark, Some(2), "{ctx}: derived keys with the mark {mark:?}"),
         other => panic!("{ctx}: descriptor, vector and entry are not all there or all absent: {other:?}"),
     }
@@ -1087,10 +1095,10 @@ fn a_failed_first_vector_writes_no_derived_key_and_no_mark<E: Target>() {
     let image = disk.crash_now(CrashKind::PowerLoss);
     let db = open_db::<E>(&image);
     let n = derived_keys(&db);
-    match mark_version(&db) {
-        Some(2) => assert_eq!(n, 3),
-        _ => assert_eq!(n, 0),
-    }
+    // The unit's own change set committed first, so the mark is at 5 either way; the
+    // derived keys are all there (3) or none.
+    assert_eq!(mark_version(&db), Some(5));
+    assert!(n == 0 || n == 3, "{n} derived keys");
     clean(&db, "after the failed first vector");
 }
 
@@ -1100,20 +1108,20 @@ fn mark_never_lowers<E: Target>() {
     let disk = SimVfs::new(9);
     let (u, id) = fixture::<E>(&disk, b"hello");
     let db = open_units::<E>(disk.as_vfs(), &cfg_at(100)).unwrap();
-    assert_eq!(mark_version(&db), Some(2));
+    assert_eq!(mark_version(&db), Some(5));
     // set_policy, an update, an archive, a delete: none writes a lower version.
     db.set_policy("doc", HistoryPolicy::Audit, ChangeMeta::default()).unwrap();
-    assert_eq!(mark_version(&db), Some(2));
+    assert_eq!(mark_version(&db), Some(5));
     let policy = get_raw(&db, &Key::LayerMeta { name: "policy/doc".into() }.encode().unwrap()).unwrap();
     assert_eq!(
         LayerMeta::decode_upto(&policy, MAX_LAYER_VERSION).unwrap().layer_version,
-        2,
+        5,
         "the policy record is not lower"
     );
     let mut cs = db.begin_changeset(ChangeMeta::default()).unwrap();
     cs.update(u, UnitUpdate { payload: b"x".to_vec(), schema_version: None, metadata: None }, None).unwrap();
     cs.commit().unwrap();
-    assert_eq!(mark_version(&db), Some(2));
+    assert_eq!(mark_version(&db), Some(5));
     // The history policy of the mark is kept when a later change set raises the version.
     db.create_unit(
         NewUnit { unit_type: "other".into(), schema_version: 1, metadata: vec![], payload: vec![1] },
@@ -1124,7 +1132,7 @@ fn mark_never_lowers<E: Target>() {
     cs.delete(u, None).unwrap();
     cs.commit().unwrap();
     assert_eq!(derived_keys(&db), 0, "the delete took every derived record");
-    assert_eq!(mark_version(&db), Some(2), "a database that had a vector stays at version 2");
+    assert_eq!(mark_version(&db), Some(5), "a database that had a vector stays at version 5");
     let _ = id;
     db.close().unwrap();
     // It reopens, and a vector written later needs no second raise.
@@ -1132,11 +1140,39 @@ fn mark_never_lowers<E: Target>() {
     let v = make(&dd, b"again");
     build(&dd, v);
     dd.close().unwrap();
-    assert_eq!(mark_version(&open_db::<E>(&disk)), Some(2));
+    assert_eq!(mark_version(&open_db::<E>(&disk)), Some(5));
+}
+
+/// A vector written to a store from before layer 5 raises the mark from 1 to
+/// 2 in the transaction of its keys, keeps the mark's history policy, and
+/// moves no count (so the mark stops at 2).
+fn a_vector_on_a_store_from_before_layer_5_raises_the_mark_to_2<E: Target>() {
+    let disk = SimVfs::new(30);
+    let mut c = cfg();
+    c.default_policy = HistoryPolicy::Audit;
+    let db = open_units::<E>(disk.as_vfs(), &c).unwrap();
+    let (u, _) = db
+        .create_unit(
+            NewUnit { unit_type: "doc".into(), schema_version: 1, metadata: vec![], payload: b"p".to_vec() },
+            ChangeMeta::default(),
+        )
+        .unwrap();
+    to_legacy(&db, 1);
+    db.close().unwrap();
+    assert_eq!(mark_version(&open_units::<E>(disk.as_vfs(), &c).unwrap()), Some(1));
+    let (dd, _) = DerivedDb::open_persisted(open_units::<E>(disk.as_vfs(), &c).unwrap()).unwrap();
+    dd.build_vector(u, &recipe(1, "model-a"), ChangeMeta::default(), &vcompute).unwrap();
+    dd.close().unwrap();
+    let db = open_units::<E>(disk.as_vfs(), &c).unwrap();
+    assert_eq!(mark_version(&db), Some(2));
+    assert_eq!(derived_keys(&db), 3);
+    assert_eq!(db.policy("anything").unwrap(), HistoryPolicy::Audit);
+    clean(&db, "a vector on a store from before layer 5");
 }
 
 /// The first change set of a new database that already persists a vector
-/// writes the mark at version 2 directly, and keeps the configured policy.
+/// writes the mark at version 5 (its unit is counted), and keeps the
+/// configured policy.
 fn a_new_database_with_a_first_vector_starts_at_version_2<E: Target>() {
     let disk = SimVfs::new(10);
     let mut c = cfg();
@@ -1152,7 +1188,7 @@ fn a_new_database_with_a_first_vector_starts_at_version_2<E: Target>() {
     assert_eq!(dd.state(&id), Some(DerivedState::Ready));
     dd.close().unwrap();
     let db = open_units::<E>(disk.as_vfs(), &c).unwrap();
-    assert_eq!(mark_version(&db), Some(2));
+    assert_eq!(mark_version(&db), Some(5));
     assert_eq!(db.policy("anything").unwrap(), HistoryPolicy::Audit);
     clean(&db, "new database");
     // An upgrade of an existing database keeps its policy too.
@@ -1172,7 +1208,7 @@ fn a_new_database_with_a_first_vector_starts_at_version_2<E: Target>() {
     dd.build_vector(first, &recipe(1, "model-a"), ChangeMeta::default(), &vcompute).unwrap();
     dd.close().unwrap();
     let db = open_units::<E>(disk2.as_vfs(), &other).unwrap();
-    assert_eq!(mark_version(&db), Some(2));
+    assert_eq!(mark_version(&db), Some(5));
     assert_eq!(db.policy("doc").unwrap(), HistoryPolicy::Audit, "the policy of the old mark, not the new config's");
 }
 
@@ -1606,7 +1642,7 @@ fn retention_purges_the_derived_data_of_a_purged_revision<E: Target>() {
     assert!(get_raw(&db, &vec_key(old)).is_none() && get_raw(&db, &src_key(u, 1, old)).is_none());
     assert!(get_raw(&db, &desc_key(current)).is_some(), "the datum of the retained revision stays");
     assert_eq!(derived_keys(&db), 3);
-    assert_eq!(mark_version(&db), Some(2));
+    assert_eq!(mark_version(&db), Some(5));
     clean(&db, "after retention");
     db.close().unwrap();
     let (dd, report) = open_dd::<E>(&disk);
@@ -2012,11 +2048,16 @@ fn persisted_states<E: Target>(db: &UnitDb<E>) -> Vec<(UnitId, VectorState)> {
         .collect()
 }
 
-/// A database still at layer version 1 holding the units `payloads`.
+/// A database still at layer version 1 holding the units `payloads`: the
+/// units are written by this build and then left as a build before layer 5
+/// left them (no live-unit counts, mark 1).
 fn v1_units<E: Target>(disk: &SimVfs, payloads: &[&[u8]]) -> Vec<UnitId> {
     let (dd, _) = open_dd::<E>(disk);
     let ids = payloads.iter().map(|p| make(&dd, p)).collect();
     dd.close().unwrap();
+    let db = open_db::<E>(disk);
+    to_legacy(&db, 1);
+    db.close().unwrap();
     let db = open_db::<E>(disk);
     assert_eq!(mark_version(&db), Some(1));
     ids
@@ -2039,7 +2080,7 @@ fn cs_persist_then_update<E: Target>() {
     dd.close().unwrap();
     let db = open_db::<E>(&disk);
     assert_eq!(persisted_states(&db), vec![(u, VectorState::Stale)]);
-    assert_eq!(mark_version(&db), Some(2));
+    assert_eq!(mark_version(&db), Some(2), "the vector raised 1 to 2; an update moves no count");
     drop(db);
     check_no_ready_on_an_old_source::<E>(&disk, "persist then update");
 }
@@ -2084,7 +2125,7 @@ fn cs_delete_then_persist<E: Target>() {
     dd.close().unwrap();
     let db = open_db::<E>(&disk);
     assert_eq!(derived_keys(&db), 0);
-    assert_eq!(mark_version(&db), Some(1), "nothing derived was written: the mark stays");
+    assert_eq!(mark_version(&db), Some(5), "nothing derived was written: the delete's count raised the mark to 5");
     clean(&db, "delete then persist");
 }
 
@@ -2149,6 +2190,7 @@ macro_rules! engines {
                 a_failed_first_vector_writes_no_derived_key_and_no_mark,
                 mark_never_lowers,
                 a_new_database_with_a_first_vector_starts_at_version_2,
+                a_vector_on_a_store_from_before_layer_5_raises_the_mark_to_2,
                 rebuilt_equals_fresh,
                 derived_loss_leaves_units_unchanged,
                 reopen_refuses_or_stales_each_damage_case,

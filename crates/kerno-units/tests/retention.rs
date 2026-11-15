@@ -98,6 +98,10 @@ fn raw<E: TxnEngine>(db: &UnitDb<E>) -> Dump {
 fn stored(d: &Dump, unit: UnitId) -> (Vec<u64>, Vec<u64>) {
     let (mut metas, mut payloads) = (Vec::new(), Vec::new());
     for (k, _) in d {
+        // Live-unit count records (`0x73`, units-v5) are outside `Key`.
+        if k.first() == Some(&0x73) {
+            continue;
+        }
         match Key::decode(k).expect("key") {
             Key::RevMeta { unit: u, rev } if u == unit => metas.push(rev.0),
             Key::RevPayload { unit: u, rev } if u == unit => payloads.push(rev.0),
@@ -402,7 +406,10 @@ fn every_point_setup<E: TxnEngine>(db: &UnitDb<E>) -> Vec<UnitId> {
     delete(db, b);
     let (c, _) = unit_with(db, "aud", 6);
     db.set_policy("aud", HistoryPolicy::Audit, meta()).unwrap();
-    update(db, c, &[9; 300]);
+    // Small on purpose: with the live-count records of units-v5 in the setup,
+    // a payload of 100 bytes or more (it was 300) moves a WAL rotation into
+    // the call, and the sync assertion below no longer holds.
+    update(db, c, &[9; 20]);
     let (d, _) = unit_with(db, "img", 2);
     vec![a, b, c, d]
 }

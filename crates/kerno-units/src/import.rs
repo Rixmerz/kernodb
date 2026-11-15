@@ -35,7 +35,8 @@ use crate::export::{DIGEST_LEN, EXPORT_MAGIC, EXPORT_VERSION, FLAG_DRAFT, NO_DEF
 use crate::ids::PublicId;
 use crate::payload::{ContentHash, HashAlg, verify_payload};
 use crate::types::{
-    CommitSeq, HistoryPolicy, ProvenanceKind, RelationId, RelationProvenance, RevNo, RevisionKind, Timestamp, UnitId,
+    CommitSeq, HistoryPolicy, Lifecycle, ProvenanceKind, RelationId, RelationProvenance, RevNo, RevisionKind,
+    Timestamp, UnitId,
 };
 use crate::verify::{lifecycle_after, verify_snapshot};
 
@@ -180,7 +181,13 @@ fn write_revision<E: TxnEngine>(cs: &mut ChangeSet<'_, E>, u: &UnitData, ri: usi
     if let Some(p) = &r.payload {
         writes.push(Write::Put(key(Key::RevPayload { unit: id, rev: r.no })?, p.clone()));
     }
+    let mut live = None;
     if r.no == u.head {
+        // The head is written once, with the lifecycle the unit ends in: an
+        // `Active` one joins the live count of its type (P5).
+        if lifecycle_after(m.kind) == Lifecycle::Active {
+            live = Some((u.unit_type.as_str(), 1));
+        }
         let head = UnitHead {
             unit_type: u.unit_type.clone(),
             schema_version: m.schema_version,
@@ -197,7 +204,7 @@ fn write_revision<E: TxnEngine>(cs: &mut ChangeSet<'_, E>, u: &UnitData, ri: usi
         };
         writes.push(Write::Put(key(Key::UnitHead { unit: id })?, head.encode()?));
     }
-    cs.retain(id, r.no, m.kind, writes)
+    cs.retain(id, r.no, m.kind, writes, live)
 }
 
 fn write_relation<E: TxnEngine>(cs: &mut ChangeSet<'_, E>, r: &Rel) -> Result<(), UnitError> {
@@ -210,8 +217,7 @@ fn write_relation<E: TxnEngine>(cs: &mut ChangeSet<'_, E>, r: &Rel) -> Result<()
         Write::Put(key(out)?, Adjacency { other: r.to }.encode()),
         Write::Put(key(inn)?, Adjacency { other: r.from }.encode()),
     ];
-    cs.adjust_count(r.from, crate::types::Direction::Out, ty, 1)?;
-    cs.adjust_count(r.to, crate::types::Direction::In, ty, 1)?;
+    cs.adjust_counts(r.from, r.to, ty, 1)?;
     for w in &writes {
         cs.write(w)?;
     }

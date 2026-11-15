@@ -92,6 +92,52 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p kerno-storage --release --lib commit_queue
 
+  # Dependency audit (threat T-10): advisories, licences, bans and sources
+  # as set in deny.toml.
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  # Coverage-guided fuzzing of the kerno-storage readers (threat T-10), one
+  # target at a time for 60 s each, as crates/kerno-storage/fuzz/README.md
+  # says: the committed corpus is only read, new inputs go to a scratch
+  # directory. Weekly (and on demand) only; needs nightly.
+  fuzz:
+    name: fuzz kerno-storage targets
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/kerno-storage
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/kerno-storage/fuzz
+      - run: cargo install cargo-fuzz --locked
+      - name: Run every target for 60 seconds
+        shell: bash
+        run: |
+          # -max_len=65536 for every target, as the README loop does; wal,
+          # manifest and open need it. A crash fails the step.
+          for t in $(cargo +nightly fuzz list); do
+            mkdir -p "$RUNNER_TEMP/fuzz-work/$t"
+            cargo +nightly fuzz run "$t" "$RUNNER_TEMP/fuzz-work/$t" "fuzz/corpus/$t" -- -max_total_time=60 -max_len=65536 -timeout=1 || exit 1
+          done
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: crates/kerno-storage/fuzz/artifacts
+          if-no-files-found: ignore
+
   bench-smoke:
     name: benchmark smoke run (tiny scale)
     runs-on: ubuntu-latest

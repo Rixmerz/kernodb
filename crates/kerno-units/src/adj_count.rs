@@ -114,15 +114,21 @@ fn count_range(unit: UnitId, dir: Direction) -> (Vec<u8>, Vec<u8>) {
     (start, end)
 }
 
-fn encode_value(count: u64) -> Vec<u8> {
+pub(crate) fn encode_value(count: u64) -> Vec<u8> {
     let mut v = vec![REL_COUNT_RECORD_VERSION, 0];
     v.extend_from_slice(&count.to_be_bytes());
     v
 }
 
-/// The count of a record value: envelope first (so a newer shape is a newer
-/// layer, not damage), then length, then the range of the count.
+/// The count of an adjacency record value (at least 1).
 fn decode_value(v: &[u8]) -> Result<u64, DecodeError> {
+    decode_count(v, 1)
+}
+
+/// The count of a record value: envelope first (so a newer shape is a newer
+/// layer, not damage), then length, then the range of the count (`min..`).
+/// The live-unit counts of layer 5 share this shape and allow 0.
+pub(crate) fn decode_count(v: &[u8], min: u64) -> Result<u64, DecodeError> {
     let (Some(&version), Some(&flags)) = (v.first(), v.get(1)) else {
         return Err(DecodeError::new(
             UnitRule::Unit9,
@@ -150,7 +156,7 @@ fn decode_value(v: &[u8]) -> Result<u64, DecodeError> {
         ));
     }
     let count = u64::from_be_bytes(v[2..].try_into().unwrap_or([0; 8]));
-    if count == 0 {
+    if count < min {
         return Err(DecodeError::new(
             UnitRule::Unit12,
             "count record with a count of 0 (the record is removed instead)",
@@ -222,21 +228,28 @@ pub(crate) fn decode_record(key: &[u8], value: &[u8]) -> Result<CountRecord, Dec
     Ok(CountRecord { unit, dir, relation_type, count })
 }
 
+/// The write one count change comes to, computed by reads alone.
+pub(crate) enum CountStep {
+    Put(Vec<u8>, u64),
+    Delete(Vec<u8>),
+    Nothing,
+}
+
 impl<E: TxnEngine> ChangeSet<'_, E> {
-    /// Adds `delta` (`+1` or `-1`) to the count of the adjacency entries of
-    /// `(unit, dir, relation_type)` as this change set sees them. Call it
+    /// Reads the count of the adjacency entries of `(unit, dir,
+    /// relation_type)` as this change set sees them and returns the write
+    /// that adds `delta` (`+1` or `-1`) to it, without writing. Call it
     /// **before** the entry is written or removed: a missing record is first
     /// built by counting the entries that exist (a database written before
     /// layer 4), and that count must not include the entry being changed. A
-    /// count that reaches zero removes its record. The first record written
-    /// raises the layer mark to 4 at commit.
-    pub(crate) fn adjust_count(
-        &mut self,
+    /// count that reaches zero removes its record.
+    fn plan_count(
+        &self,
         unit: UnitId,
         dir: Direction,
         relation_type: &str,
         delta: i64,
-    ) -> Result<(), UnitError> {
+    ) -> Result<CountStep, UnitError> {
         let k = count_key(unit, dir, relation_type);
         let txn = self.txn()?;
         let (existing, base) = match txn.get(&k)? {
@@ -248,13 +261,46 @@ impl<E: TxnEngine> ChangeSet<'_, E> {
         };
         let next =
             if delta >= 0 { base.saturating_add(delta as u64) } else { base.saturating_sub(delta.unsigned_abs()) };
-        if next > 0 {
-            self.write(&Write::Put(k, encode_value(next)))?;
-            self.count_ops += 1;
+        Ok(if next > 0 {
+            CountStep::Put(k, next)
         } else if existing {
-            self.write(&Write::Delete(k))?;
+            CountStep::Delete(k)
+        } else {
+            CountStep::Nothing
+        })
+    }
+
+    fn apply_count(&mut self, step: CountStep) -> Result<(), UnitError> {
+        match step {
+            CountStep::Put(k, n) => {
+                self.write(&Write::Put(k.clone(), encode_value(n)))?;
+                self.count_live.insert(k);
+            }
+            CountStep::Delete(k) => {
+                self.write(&Write::Delete(k.clone()))?;
+                self.count_live.remove(&k);
+            }
+            CountStep::Nothing => {}
         }
         Ok(())
+    }
+
+    /// Adds `delta` to the count of `(from, Out)` and of `(to, In)`. Both
+    /// next counts are read before either is written, so a read that fails
+    /// (a damaged record, an engine error) leaves the change set untouched.
+    /// A record written and removed again in one change set does not raise
+    /// the layer mark at commit.
+    pub(crate) fn adjust_counts(
+        &mut self,
+        from: UnitId,
+        to: UnitId,
+        relation_type: &str,
+        delta: i64,
+    ) -> Result<(), UnitError> {
+        let out = self.plan_count(from, Direction::Out, relation_type, delta)?;
+        let inn = self.plan_count(to, Direction::In, relation_type, delta)?;
+        self.apply_count(out)?;
+        self.apply_count(inn)
     }
 }
 

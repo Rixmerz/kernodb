@@ -4,6 +4,8 @@
 
 > Each piece of data is stored once, its derived representations stay consistent, its evolution can be reconstructed, and its access and retention policies are explicit.
 
+**Where Kerno is going:** see the [product roadmap](ROADMAP.md): Python and Node bindings, hybrid retrieval (keywords, vectors and relations), a query language, 1.0, and a cloud server mode.
+
 ## Status
 
 Kerno is under development. **There is no 1.0 release, and no stability promise yet for the file format or the API.** The on-disk format v1 is frozen in the repository ([ADR-0013](docs/adr/0013-formato-v1-y-protocolo-del-motor.md)), and the test vectors fail if one of its bytes changes, but that freeze is not a compatibility promise to users. Whether and when to declare 1.0 is reserved to the project owner.
@@ -47,6 +49,8 @@ crates/kerno-core/      contract shared by the crates: errors, write batches, du
 crates/kerno-storage/   storage engine: leveled LSM tree on format v1, WAL, MANIFEST, transactions; all file access goes through Vfs
 crates/kerno-testkit/   test kit: Vfs with crash and failure simulation, shared test suites and a reference engine
 crates/kerno-units/     units layer over the engine: units, revisions, relations, indexes, planner and derived data
+crates/kerno-mcp/       MCP server that gives an AI agent a Kerno database as long-term memory (see crates/kerno-mcp/README.md)
+crates/kerno-cli/       `kerno`, an administration command-line tool for any Kerno database directory (see crates/kerno-cli/README.md)
 examples/               agent-memory: an example that uses only the public API; it is outside the workspace
 spikes/                 M0 prototypes and benchmarks; not the engine, and their formats are not frozen, so do not create databases with them
 docs/                   architecture, ADRs, file format, security, testing and roadmap

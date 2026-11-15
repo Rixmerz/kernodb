@@ -14,6 +14,11 @@
 //!   commit after `s`),
 //! * `verify()` accepts the directory before it is opened.
 //!
+//! Two more tests run the same loop with a writer that commits through
+//! `begin_write` (a transaction per batch) and with a writer that also calls
+//! `compact_range` over the whole key space every `COMPACT_EVERY` commits, so
+//! kills land in a transaction commit and in a directed compaction.
+//!
 //! A second pair of tests kills a child with four concurrent writer threads
 //! (group commit) and, in one of them, `wal_preallocate`. Each writer owns a
 //! disjoint set of keys, so the check is per writer: its keys equal the model
@@ -37,6 +42,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use std::ops::Bound;
+
+use kerno_core::Op;
 use kerno_core::contract::{Durability, Engine, Snapshot};
 use kerno_core::vfs::StdVfs;
 use kerno_storage::{KernoDb, VerifyOptions, verify};
@@ -77,16 +85,67 @@ impl Drop for TempDir {
     }
 }
 
+/// How the single-writer child commits (and what else it does).
+#[derive(Clone, Copy)]
+enum CommitPath {
+    /// `Engine::commit` of the whole batch.
+    Commit,
+    /// `begin_write`, the batch's operations, `WriteTxn::commit`.
+    Txn,
+    /// `Commit`, plus `compact_range` over everything every `COMPACT_EVERY` commits.
+    Compact,
+}
+
+impl CommitPath {
+    fn name(self) -> &'static str {
+        match self {
+            CommitPath::Commit => "commit",
+            CommitPath::Txn => "txn",
+            CommitPath::Compact => "compact",
+        }
+    }
+
+    fn from_name(name: &str) -> CommitPath {
+        [CommitPath::Commit, CommitPath::Txn, CommitPath::Compact]
+            .into_iter()
+            .find(|p| p.name() == name)
+            .unwrap_or_else(|| panic!("unknown commit path {name:?}"))
+    }
+}
+
+/// Commits between two `compact_range` calls of the `Compact` writer.
+const COMPACT_EVERY: u64 = 8;
+
+/// Commits `batch_for(seq)` through a transaction and returns its sequence.
+fn commit_in_txn(db: &KernoDb, seq: u64) -> u64 {
+    let mut txn = db.begin_write().expect("begin_write");
+    for op in batch_for(seq).ops() {
+        match op {
+            Op::Put { key, value } => txn.put(key, value),
+            Op::Delete { key } => txn.delete(key),
+            Op::DeleteRange { start, end } => txn.delete_range(start, end),
+        }
+        .expect("a transaction operation");
+    }
+    txn.commit().expect("the transaction commits")
+}
+
 /// The child: opens the database, then commits `batch_for(seq)` for each next
 /// sequence and reports it once `commit` returned, until it is killed.
-fn writer(dir: &Path, durability: Durability) {
+fn writer(dir: &Path, durability: Durability, path: CommitPath) {
     let db = KernoDb::open(StdVfs::shared(), dir, &config(durability)).expect("the writer opens the database");
     let start = db.snapshot().expect("snapshot of the recovered state").seq();
     report(&format!("open {start}"));
     for seq in start + 1..=start + MAX_COMMITS {
-        let got = db.commit(&batch_for(seq)).expect("the writer commits");
+        let got = match path {
+            CommitPath::Txn => commit_in_txn(&db, seq),
+            CommitPath::Commit | CommitPath::Compact => db.commit(&batch_for(seq)).expect("the writer commits"),
+        };
         assert_eq!(got, seq, "sequences are consecutive");
         report(&format!("acked {seq}"));
+        if matches!(path, CommitPath::Compact) && seq % COMPACT_EVERY == 0 {
+            db.compact_range(Bound::Unbounded, Bound::Unbounded).expect("the writer compacts");
+        }
     }
     // Not reached when the parent does its job; leaves the handle unclosed
     // like the kill would.
@@ -121,10 +180,10 @@ fn check_recovered(db: &KernoDb, model: &mut Model, model_seq: &mut u64, acked: 
     s
 }
 
-fn kill_loop(test: &str, durability: Durability) {
+fn kill_loop(test: &str, durability: Durability, path: CommitPath) {
     let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mode = mode_name(durability);
-    let tmp = TempDir::new(mode);
+    let tmp = TempDir::new(&format!("{mode}-{}", path.name()));
     let vfs = StdVfs::shared();
     // The directory is created and closed before the first child, so that a
     // kill very early in a child's life finds a complete database.
@@ -137,7 +196,7 @@ fn kill_loop(test: &str, durability: Durability) {
     for iter in 0..iterations {
         let label = format!("{mode} iteration {iter}");
         let mut rng = Rng::new(0x4B49_4C4C ^ iter);
-        let mut child = spawn_child(test, "writer", &[tmp.0.to_str().expect("a UTF-8 temp dir"), mode]);
+        let mut child = spawn_child(test, "writer", &[tmp.0.to_str().expect("a UTF-8 temp dir"), mode, path.name()]);
         let mut out = BufReader::new(child.stdout.take().expect("piped stdout"));
         let progress = Arc::new(Progress { acked: AtomicU64::new(0), opened: AtomicBool::new(false) });
         let reader = {
@@ -193,7 +252,8 @@ fn kill_loop(test: &str, durability: Durability) {
     assert!(report.is_ok(), "final verify: {:?}", report.issues);
     assert!(s > 0, "{iterations} kills and not one commit survived: the test proved nothing");
     eprintln!(
-        "process_kill {mode}: {iterations} kills ({kills_after_progress} after progress), recovered sequence {s}"
+        "process_kill {mode}/{}: {iterations} kills ({kills_after_progress} after progress), recovered sequence {s}",
+        path.name()
     );
 }
 
@@ -202,10 +262,10 @@ fn kill_dash_9_writer_recovers_acked_prefix_sync() {
     if let Some(role) = child_role() {
         assert_eq!(role, "writer");
         let args = child_args();
-        writer(Path::new(&args[0]), mode_from(&args[1]));
+        writer(Path::new(&args[0]), mode_from(&args[1]), CommitPath::from_name(&args[2]));
         return;
     }
-    kill_loop("kill_dash_9_writer_recovers_acked_prefix_sync", Durability::Sync);
+    kill_loop("kill_dash_9_writer_recovers_acked_prefix_sync", Durability::Sync, CommitPath::Commit);
 }
 
 #[test]
@@ -213,10 +273,39 @@ fn kill_dash_9_writer_recovers_acked_prefix_buffered() {
     if let Some(role) = child_role() {
         assert_eq!(role, "writer");
         let args = child_args();
-        writer(Path::new(&args[0]), mode_from(&args[1]));
+        writer(Path::new(&args[0]), mode_from(&args[1]), CommitPath::from_name(&args[2]));
         return;
     }
-    kill_loop("kill_dash_9_writer_recovers_acked_prefix_buffered", Durability::Buffered);
+    kill_loop("kill_dash_9_writer_recovers_acked_prefix_buffered", Durability::Buffered, CommitPath::Commit);
+}
+
+/// Every `CommitPath` but `Commit` is a child of its own test, run the same loop.
+fn single_writer_test(test: &str, durability: Durability, path: CommitPath) {
+    if let Some(role) = child_role() {
+        assert_eq!(role, "writer");
+        let args = child_args();
+        writer(Path::new(&args[0]), mode_from(&args[1]), CommitPath::from_name(&args[2]));
+        return;
+    }
+    kill_loop(test, durability, path);
+}
+
+#[test]
+fn kill_dash_9_writer_in_begin_write_recovers_acked_prefix_sync() {
+    single_writer_test(
+        "kill_dash_9_writer_in_begin_write_recovers_acked_prefix_sync",
+        Durability::Sync,
+        CommitPath::Txn,
+    );
+}
+
+#[test]
+fn kill_dash_9_writer_with_compact_range_recovers_acked_prefix_sync() {
+    single_writer_test(
+        "kill_dash_9_writer_with_compact_range_recovers_acked_prefix_sync",
+        Durability::Sync,
+        CommitPath::Compact,
+    );
 }
 
 /// Concurrent writer threads in the group-commit child.

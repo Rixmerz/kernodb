@@ -76,9 +76,9 @@ use kerno_core::{Durability, MAX_VALUE_LEN};
 use crate::clock::{Clock, SystemClock, UnitIdSource, UuidV7Source};
 use crate::codec::{
     Adjacency, ChangeSetRecord, CsMember, Key, LAYER_MARK_NAME, LAYER_VERSION, LAYER_VERSION_DERIVED,
-    LAYER_VERSION_PUBLIC_IDS, LAYER_VERSION_REL_COUNTS, LayerMeta, MAX_CHANGESET_FIELD_LEN, MAX_LAYER_VERSION,
-    MAX_MEMBER_COUNT, MAX_METADATA_LEN, MAX_REV_REF_LEN, MAX_UNIT_TYPE_LEN, RelationRecord, RevisionMeta, TAG_REL_IN,
-    TAG_REL_OUT, UnitHead, valid_relation_type,
+    LAYER_VERSION_PUBLIC_IDS, LAYER_VERSION_REL_COUNTS, LAYER_VERSION_TYPE_COUNTS, LayerMeta, MAX_CHANGESET_FIELD_LEN,
+    MAX_LAYER_VERSION, MAX_MEMBER_COUNT, MAX_METADATA_LEN, MAX_REV_REF_LEN, MAX_UNIT_TYPE_LEN, RelationRecord,
+    RevisionMeta, TAG_REL_IN, TAG_REL_OUT, UnitHead, valid_relation_type,
 };
 use crate::error::{DecodeError, UnitError};
 use crate::payload::{ContentHash, MAX_PAYLOAD_LEN, PAYLOAD_CODEC_OPAQUE, verify_payload};
@@ -566,7 +566,7 @@ impl<E: TxnEngine> UnitDb<E> {
             layer_version,
             derived_ops: 0,
             token_ops: 0,
-            count_ops: 0,
+            count_live: BTreeSet::new(),
             members: Vec::new(),
             relation_ops: 0,
             touched: BTreeSet::new(),
@@ -819,6 +819,39 @@ impl<E: Engine> UnitSnapshot<E> {
             return Ok(None);
         };
         let record = RelationRecord::decode(&raw).map_err(|e| context(e, &format!("REL {id}")))?;
+        // K5 (UNIT-36): the record is consistent with the snapshot, its two
+        // ends are Active units, and both adjacency entries exist. Two head
+        // reads and two entry reads per call.
+        if record.created_seq.0 > self.snap.seq() {
+            return Err(corruption(format!(
+                "relation {id}: created_seq {} after the snapshot {}",
+                record.created_seq,
+                self.snap.seq()
+            )));
+        }
+        for unit in [record.from, record.to] {
+            let get = |k: &[u8]| self.snap.get(k);
+            match crate::history::read_head(&get, unit)? {
+                Some(h) if h.lifecycle == Lifecycle::Active => {}
+                Some(h) => return Err(corruption(format!("relation {id}: unit {unit} is {:?}", h.lifecycle))),
+                None => return Err(corruption(format!("relation {id}: unit {unit} does not exist"))),
+            }
+        }
+        let (out_key, in_key) = (
+            Key::RelationOut { unit: record.from, relation_type: record.relation_type.clone(), edge: id },
+            Key::RelationIn { unit: record.to, relation_type: record.relation_type.clone(), edge: id },
+        );
+        for (side, k, other) in [("REL_OUT", out_key, record.to), ("REL_IN", in_key, record.from)] {
+            let ok = match self.snap.get(&key(k)?)? {
+                Some(v) => {
+                    Adjacency::decode(&v).map_err(|e| context(e, &format!("{side} entry of {id}")))?.other == other
+                }
+                None => false,
+            };
+            if !ok {
+                return Err(corruption(format!("relation {id}: {side} entry missing or wrong")));
+            }
+        }
         Ok(Some(Relation::new(id, record)))
     }
 
@@ -952,9 +985,11 @@ pub struct ChangeSet<'db, E: TxnEngine + 'db> {
     /// Public id records written so far (ADR-0005): they raise the mark to
     /// layer version 3 and always travel with a member.
     pub(crate) token_ops: usize,
-    /// Adjacency count records written so far (P1): they raise the mark to
-    /// layer version 4.
-    pub(crate) count_ops: usize,
+    /// Keys of the count records this change set leaves written: an
+    /// adjacency count (P1, `0x72`) raises the mark to layer version 4, a
+    /// live-unit count (P5, `0x73`) to 5; a record removed again does not
+    /// count.
+    pub(crate) count_live: BTreeSet<Vec<u8>>,
     members: Vec<(RevisionId, RevisionKind)>,
     /// Relations created or deleted so far (E4-02): they are not members, but
     /// they count against `max_changeset_ops` and make the change set non-empty.
@@ -986,6 +1021,9 @@ struct Planned {
     writes: Vec<Write>,
     rev: RevisionId,
     kind: RevisionKind,
+    /// How the operation moves the live count of a unit type (P5): `+1` when
+    /// a unit becomes `Active`, `-1` when one stops being.
+    live: Option<(String, i64)>,
 }
 
 impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
@@ -1085,7 +1123,10 @@ impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
 
     /// [`apply`](Self::apply) without the derived follow-up, for a plan that
     /// already carries it.
-    fn apply_planned_only(&mut self, plan: Planned) -> Result<RevNo, UnitError> {
+    fn apply_planned_only(&mut self, plan: Planned, live: Option<(Vec<u8>, u64)>) -> Result<RevNo, UnitError> {
+        if let Some(l) = live {
+            self.put_live(l)?;
+        }
         for w in &plan.writes {
             self.write(w)?;
         }
@@ -1103,6 +1144,13 @@ impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
         // then resolves like one never issued (ADR-0005).
         if plan.kind == RevisionKind::Delete {
             derived.extend(self.plan_token_removal(plan.rev.unit)?);
+        }
+        // The live count of the unit's type moves in this same transaction
+        // (P5). Planned here, by reads, before the first write: a refusal
+        // leaves no count without its head.
+        let live = plan.live.as_ref().map(|(t, d)| self.plan_live(t, *d)).transpose()?;
+        if let Some(l) = live {
+            self.put_live(l)?;
         }
         for w in plan.writes.iter().chain(&derived) {
             self.write(w)?;
@@ -1215,7 +1263,7 @@ impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
             writes.push(Write::Put(key(Key::RevPayload { unit, rev })?, p.to_vec()));
         }
         writes.push(Write::Put(key(Key::CsMember { seq: self.seq, ordinal })?, member.encode()?));
-        Ok(Planned { writes, rev: RevisionId { unit, rev }, kind })
+        Ok(Planned { writes, rev: RevisionId { unit, rev }, kind, live: None })
     }
 
     /// The current head of `id` (verified), refusing a missing unit, an
@@ -1272,7 +1320,9 @@ impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
             payload_len: new.payload.len() as u32,
             metadata: new.metadata,
         };
-        let plan = self.plan(id, head, RevisionKind::Create, Some(&new.payload), None)?;
+        let unit_type = head.unit_type.clone();
+        let mut plan = self.plan(id, head, RevisionKind::Create, Some(&new.payload), None)?;
+        plan.live = Some((unit_type, 1));
         self.apply(plan)?;
         Ok(id)
     }
@@ -1324,7 +1374,9 @@ impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
         };
         let mut next = self.next_head(&head);
         next.lifecycle = to;
-        let plan = self.plan(id, next, kind, Some(&payload), None)?;
+        let live = (next.unit_type.clone(), if to == Lifecycle::Archived { -1 } else { 1 });
+        let mut plan = self.plan(id, next, kind, Some(&payload), None)?;
+        plan.live = Some(live);
         self.apply(plan)
     }
 
@@ -1349,7 +1401,9 @@ impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
         next.lifecycle = Lifecycle::Deleted;
         next.content_hash = ContentHash::blake3(PAYLOAD_CODEC_OPAQUE, &[]);
         next.payload_len = 0;
-        let plan = self.plan(id, next, RevisionKind::Delete, None, None)?;
+        let mut plan = self.plan(id, next, RevisionKind::Delete, None, None)?;
+        // An archived unit already left the live count.
+        plan.live = (head.lifecycle == Lifecycle::Active).then(|| (head.unit_type.clone(), -1));
         self.apply(plan)
     }
 
@@ -1483,8 +1537,7 @@ impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
         ];
         // Counts before the entries: a missing record is built from the
         // entries that exist, and the new ones are not written yet.
-        self.adjust_count(from, Direction::Out, relation_type, 1)?;
-        self.adjust_count(to, Direction::In, relation_type, 1)?;
+        self.adjust_counts(from, to, relation_type, 1)?;
         self.apply_relation_writes(&writes)?;
         Ok(edge)
     }
@@ -1505,8 +1558,7 @@ impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
             Write::Delete(key(Key::RelationOut { unit: r.from, relation_type: t(), edge })?),
             Write::Delete(key(Key::RelationIn { unit: r.to, relation_type: t(), edge })?),
         ];
-        self.adjust_count(r.from, Direction::Out, &r.relation_type, -1)?;
-        self.adjust_count(r.to, Direction::In, &r.relation_type, -1)?;
+        self.adjust_counts(r.from, r.to, &r.relation_type, -1)?;
         self.apply_relation_writes(&writes)
     }
 
@@ -1569,7 +1621,9 @@ impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
         });
         // The mark goes to version 2 in the transaction of the first derived
         // record, and no writer lowers it (ADR-0020 §S3.4, §S3.5).
-        let wants = if self.count_ops > 0 {
+        let wants = if self.count_live.iter().any(|k| k.first() == Some(&crate::type_count::TAG_TYPE_COUNT)) {
+            LAYER_VERSION_TYPE_COUNTS
+        } else if !self.count_live.is_empty() {
             LAYER_VERSION_REL_COUNTS
         } else if self.token_ops > 0 {
             LAYER_VERSION_PUBLIC_IDS
@@ -1661,6 +1715,7 @@ impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
         rev: RevNo,
         kind: RevisionKind,
         mut writes: Vec<Write>,
+        live: Option<(&str, i64)>,
     ) -> Result<(), UnitError> {
         self.txn()?;
         if self.touched.contains(&unit) {
@@ -1677,7 +1732,10 @@ impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
             let purge = crate::vector_store::SourceEvent::Purged(rev);
             writes.extend(crate::vector_store::plan_source_event(&crate::vector_store::TxnReader(txn), unit, purge)?);
         }
-        self.apply_planned_only(Planned { writes, rev: RevisionId { unit, rev }, kind })?;
+        // Last read of the operation: after it only writes remain, so a
+        // refusal above leaves no count without its head (P5).
+        let live = live.map(|(t, d)| self.plan_live(t, d)).transpose()?;
+        self.apply_planned_only(Planned { writes, rev: RevisionId { unit, rev }, kind, live: None }, live)?;
         Ok(())
     }
 

@@ -738,12 +738,14 @@ fn rebuilt_equals_fresh<E: TxnEngine>(seed: u64) {
 
 // -------------------------------------------------------------- verifier
 
-/// K2 (E9-22): units whose entry was lost. `IDX_META` counts the entries the
-/// build wrote, and a scan of `IDX_PRIMARY` visits all of them whatever the
-/// filter, so a lost entry that the count still includes is `Corruption`
-/// instead of a short answer. Two losses stay invisible to a read and are
-/// pinned as such: a count lowered to match (only the heads can tell), and an
-/// `IDX_TYPE` entry (a type range has no count). `verify_units` reports all.
+/// K2 (E9-22, closed by P5): units whose entry was lost. `IDX_META` counts
+/// the entries the build wrote, and a scan of `IDX_PRIMARY` visits all of
+/// them whatever the filter, so a lost entry that the count still includes is
+/// `Corruption` instead of a short answer. The live count per unit type
+/// (`units-v5.md`) closes the other two: a total lowered to match is seen by
+/// the tally of the entries by type, and a lost `IDX_TYPE` entry by the count
+/// of its type. `verify_units` reports all. The limit that remains (a count
+/// lost together with its entry) is pinned in `type_counts.rs`.
 fn index_path_with_a_missing_entry<E: TxnEngine>() {
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Read {
@@ -771,12 +773,12 @@ fn index_path_with_a_missing_entry<E: TxnEngine>() {
         (
             "IDX_PRIMARY missing, count lowered",
             Box::new(move |w| vec![(entry_key(u0), None), (meta_key(), Some(meta_value(w, 2)))]),
-            [Read::Short, Read::Short, Read::Right],
+            [Read::Corrupt, Read::Corrupt, Read::Right],
         ),
         (
             "IDX_TYPE missing",
             Box::new(move |w| vec![(type_key("a", 1, u0), None), (meta_key(), Some(meta_value(w, 3)))]),
-            [Read::Right, Read::Right, Read::Short],
+            [Read::Right, Read::Right, Read::Corrupt],
         ),
     ];
     for (name, patch, expected) in cases {
@@ -943,10 +945,11 @@ fn index_path_refuses_what_it_can_see<E: TxnEngine>() {
     let e = snap.indexed_scan_via(IndexPath::Primary, &by_type("b")).unwrap_err();
     assert!(matches!(&e, UnitError::Storage(kerno_core::Error::Corruption(_))), "{e}");
     assert!(db.verify_units().unwrap().rules().contains("UNIT-37"));
-    // ... but a filter that skips it silently loses the unit: this is what
-    // the differential test would flag, and the verifier reports.
-    let primary = |f: &UnitFilter| snap.indexed_scan_via(IndexPath::Primary, f).unwrap();
-    assert_ne!(primary(&by_type("a")), snap.reference_filter(&by_type("a")).unwrap());
+    // ... and so is a filter that skips it: the tally of the entries by type
+    // no longer matches the live counts (P5; it used to lose the unit
+    // silently).
+    let e = snap.indexed_scan_via(IndexPath::Primary, &by_type("a")).unwrap_err();
+    assert!(matches!(&e, UnitError::Storage(kerno_core::Error::Corruption(_))), "{e}");
     assert_eq!(db.rebuild_index().unwrap().state, IndexState::Ready);
     assert_eq!(
         check(&db.snapshot().unwrap(), &model_of(&u, &[("a", 1), ("b", 1)]), "rebuilt").state,
@@ -957,30 +960,28 @@ fn index_path_refuses_what_it_can_see<E: TxnEngine>() {
     forge(vec![(entry_key(u[2]), Some(entry_value("c", 1)))], 3);
     let snap = db.snapshot().unwrap();
     assert!(snap.indexed_scan(&all).is_err());
-    assert!(
-        snap.indexed_scan_via(IndexPath::Primary, &by_type("a")).is_ok(),
-        "entries the filter skips are not opened"
-    );
+    // The filter skips the entry, so it is not opened; the live count of its
+    // type (0 active units of `c`) finds it all the same (P5).
+    assert!(snap.indexed_scan_via(IndexPath::Primary, &by_type("a")).is_err());
     // The entry of a unit that does not exist.
     forge(vec![(entry_key(u[2]), None), (entry_key(UnitId([0xEE; 16])), Some(entry_value("a", 1)))], 3);
     assert!(db.snapshot().unwrap().indexed_scan(&all).is_err());
-    // An entry that is gone.
+    // An entry that is gone, the `IDX_META` total lowered to match (K2).
     forge(vec![(entry_key(UnitId([0xEE; 16])), None), (entry_key(u[1]), None)], 1);
-    assert_ne!(
-        db.snapshot().unwrap().indexed_scan(&all).unwrap(),
-        db.snapshot().unwrap().reference_filter(&all).unwrap()
-    );
+    let e = db.snapshot().unwrap().indexed_scan(&all).unwrap_err();
+    assert!(matches!(&e, UnitError::Storage(kerno_core::Error::Corruption(_))), "{e}");
     assert!(db.verify_units().unwrap().rules().contains("UNIT-37"));
 
     // The same for IDX_TYPE (E4-04): an entry whose key disagrees with the
-    // head is refused; a missing one silently loses the unit, which the
-    // verifier reports.
+    // head is refused, and a missing one is refused by the live count of its
+    // type (P5; it used to lose the unit silently). The verifier reports both.
     assert_eq!(db.rebuild_index().unwrap().state, IndexState::Ready);
     forge(vec![(type_key("a", 1, u[0]), None), (type_key("b", 1, u[0]), Some(type_value()))], 2);
     let snap = db.snapshot().unwrap();
     let e = snap.indexed_scan(&by_type("b")).unwrap_err();
     assert!(matches!(&e, UnitError::Storage(kerno_core::Error::Corruption(_))), "{e}");
-    assert_ne!(snap.indexed_scan(&by_type("a")).unwrap(), snap.reference_filter(&by_type("a")).unwrap());
+    let e = snap.indexed_scan(&by_type("a")).unwrap_err();
+    assert!(matches!(&e, UnitError::Storage(kerno_core::Error::Corruption(_))), "{e}");
     assert!(db.verify_units().unwrap().rules().contains("UNIT-38"));
     forge(vec![(type_key("b", 1, u[0]), None), (type_key("c", 1, u[2]), Some(type_value()))], 2);
     let e = db.snapshot().unwrap().indexed_scan(&by_type("c")).unwrap_err();

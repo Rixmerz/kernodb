@@ -103,6 +103,10 @@ fn stored<E: TxnEngine>(db: &UnitDb<E>) -> Stored {
         let page = snap.scan(start, Bound::Unbounded, 256).expect("scan");
         let n = page.len();
         for (k, _) in &page {
+            // Live-unit count records (`0x73`, units-v5) are outside `Key`.
+            if k.first() == Some(&0x73) {
+                continue;
+            }
             match Key::decode(k).expect("key") {
                 Key::RevMeta { unit, rev } => {
                     out.entry(unit).or_default().0.insert(rev.0);
