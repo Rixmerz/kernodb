@@ -4,6 +4,8 @@
 
 > Each piece of data is stored once, its derived representations stay consistent, its evolution can be reconstructed, and its access and retention policies are explicit.
 
+**Where Kerno is going:** see the [product roadmap](ROADMAP.md): Python and Node bindings, hybrid retrieval (keywords, vectors and relations), a query language, 1.0, and a cloud server mode.
+
 ## Status
 
 Kerno is under development. **There is no 1.0 release, and no stability promise yet for the file format or the API.** The on-disk format v1 is frozen in the repository ([ADR-0013](docs/adr/0013-formato-v1-y-protocolo-del-motor.md)), and the test vectors fail if one of its bytes changes, but that freeze is not a compatibility promise to users. Whether and when to declare 1.0 is reserved to the project owner.
