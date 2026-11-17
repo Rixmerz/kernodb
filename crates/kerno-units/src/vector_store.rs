@@ -35,8 +35,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Bound;
 
-use kerno_core::contract::{Snapshot, Txn, TxnEngine};
+use kerno_core::contract::{Engine, Snapshot, Txn, TxnEngine};
 
+use crate::ann::{AnnIndex, SyncReport};
 use crate::codec::{
     ENVELOPE_VERSION, Key, LAYER_VERSION_DERIVED, TAG_DERIVED_DESC, TAG_DERIVED_SRC, TAG_DERIVED_VEC, UnitHead,
 };
@@ -1184,6 +1185,33 @@ impl<E: TxnEngine> DerivedDb<E> {
     /// or committed.
     pub fn vector(&self, id: &DerivedId) -> Option<Vec<f32>> {
         self.lock().vectors.get(id).cloned()
+    }
+
+    /// Makes `index` hold the `Ready` vectors made with `recipe`, one per unit
+    /// (the index is keyed by unit, and the datum's id is its stamp), so it is
+    /// in step after any insert, replacement or delete committed since the last
+    /// call. Only what changed is written, in one commit of the index; a vector
+    /// whose stamp is already indexed is not read. The registry lock is held
+    /// meanwhile, so the index matches one state of the registry. Vectors the
+    /// index cannot hold (another dimension, a zero vector under cosine) are
+    /// counted in [`SyncReport::skipped`].
+    ///
+    /// ponytail: walks every vector of the registry to find what changed
+    /// (cheap: stamps are compared, nothing copied); keep a change log if that
+    /// walk ever dominates.
+    pub fn sync_ann<A: Engine>(&self, index: &mut AnnIndex<A>, recipe: &VectorRecipe) -> Result<SyncReport, UnitError> {
+        let inner = self.lock();
+        let mut desired = Vec::new();
+        for (id, vector) in &inner.vectors {
+            let Some(d) = inner.registry.descriptor(id) else { continue };
+            if inner.registry.state(id) != Some(DerivedState::Ready) || VectorRecipe::of(d) != *recipe {
+                continue;
+            }
+            if let Some(source) = d.sources().next() {
+                desired.push((source.unit, id.0, vector.as_slice()));
+            }
+        }
+        index.reconcile(desired)
     }
 
     /// Computes and persists the vector of `unit` at its current revision.
