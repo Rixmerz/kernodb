@@ -13,6 +13,8 @@ members = [
     "spikes/storage/spike-lsm",
     "spikes/storage/spike-bench",
 ]
+# The Python extension is built by maturin, not cargo: it links libpython and carries its own lockfile.
+exclude = ["bindings/python"]
 
 [workspace.package]
 version = "0.0.0"
