@@ -22,7 +22,8 @@
 //! plan ([`planner`]). E8-04 persists vectors as derived data, layer version 2
 //! ([`vector_store`], ADR-0020). E8-06 adds summaries as derived data ([`consolidation`]).
 //! Phase B adds keyword search: a full-text index ranked by BM25 ([`fulltext`]),
-//! and an approximate nearest-neighbour index over those vectors ([`ann`]). This crate
+//! an approximate nearest-neighbour index over those vectors ([`ann`]), and
+//! pluggable embedding providers ([`embed`]). This crate
 //! stays separate from `kerno-storage`.
 
 pub mod adj_count;
@@ -37,6 +38,7 @@ pub mod db;
 pub mod derived;
 pub mod derived_query;
 pub mod derived_stale;
+pub mod embed;
 pub mod error;
 pub mod export;
 pub mod fingerprint;
@@ -79,6 +81,7 @@ pub use db::{
 };
 pub use derived::{DerivedDescriptor, DerivedError, DerivedId, DerivedRegistry, DerivedState};
 pub use derived_stale::{Compute, DerivedChangeSet, DerivedDb, DerivedStaleError, SourceInput, input_hash};
+pub use embed::{EmbedError, EmbeddingProvider, HashingProvider};
 pub use error::{DecodeError, ErrorClass, UnitError, UnitRule};
 pub use fingerprint::{
     FINGERPRINT_VERSION, Fingerprint, FingerprintAlg, FingerprintKey, NormalizedQuery, QueryKind, RelationQuery,

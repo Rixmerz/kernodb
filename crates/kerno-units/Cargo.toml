@@ -12,6 +12,12 @@ repository.workspace = true
 kerno-core.workspace = true
 crc32c.workspace = true
 blake3.workspace = true
+# Only for the `embed-openai` feature: a remote or local OpenAI-compatible
+# embedding endpoint. Never reached by kerno-core or by a default build. TLS is
+# the platform's (`native-tls`), not rustls: rustls pulls ring, rustls-webpki
+# and webpki-roots, whose licences deny.toml does not allow.
+ureq = { version = "3", optional = true, default-features = false, features = ["json", "native-tls-no-default"] }
+serde_json = { version = "1", optional = true }
 
 [features]
 # The raw write accessor (`UnitDb::raw_commit`) and the engine test hooks
@@ -23,6 +29,10 @@ blake3.workspace = true
 # targets below that call them build only with it; plain `cargo test` skips
 # them, `cargo test --features test-support` (or `--all-features`) runs them.
 test-support = []
+# `embed::OpenAiCompatible` (a client of `POST {base_url}/embeddings`, for a
+# remote API or a local model). Off by default: the default build has no HTTP
+# client, no TLS and no JSON parser. The key comes from the environment.
+embed-openai = ["dep:ureq", "dep:serde_json"]
 
 [dev-dependencies]
 proptest.workspace = true

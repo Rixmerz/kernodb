@@ -319,6 +319,9 @@ pub struct UnitDb<E: TxnEngine> {
     /// The result cache (E6-02): off until a caller switches it on; shared
     /// with every snapshot. In memory only, outside every transaction.
     cache: Arc<crate::cache::ResultCache>,
+    /// The embedding provider the caller registered (see [`crate::embed`]);
+    /// none until one is. In memory only: it is never written to the database.
+    pub(crate) embedder: Mutex<Option<Arc<dyn crate::embed::EmbeddingProvider>>>,
 }
 
 fn layer_mark_key() -> Vec<u8> {
@@ -480,6 +483,7 @@ impl<E: TxnEngine> UnitDb<E> {
                 index_builds: AtomicUsize::new(0),
                 observer: Arc::default(),
                 cache: Arc::default(),
+                embedder: Mutex::new(None),
             }),
             Err(e) => {
                 let _ = engine.close();
