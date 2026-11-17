@@ -42,6 +42,7 @@ pub mod export;
 pub mod fingerprint;
 pub mod fulltext;
 pub mod history;
+pub mod hygiene;
 pub mod ids;
 pub mod import;
 pub mod index;
