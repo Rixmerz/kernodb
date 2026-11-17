@@ -160,6 +160,9 @@ pub enum CrossRule {
     /// Live-unit count records in a database whose layer mark is below
     /// version 5.
     Unit48,
+    /// The full-text index (`0x74`..`0x76`, [`crate::fulltext`]) disagrees
+    /// with the head payloads it indexes, or with its own statistics.
+    Unit49,
 }
 
 impl CrossRule {
@@ -397,6 +400,8 @@ struct State {
     /// Live-unit count records that decode, by unit type.
     type_counts: BTreeMap<String, u64>,
     first_type_count_key: Option<Vec<u8>>,
+    /// The full-text index and the text it must hold (UNIT-49).
+    fulltext: crate::fulltext::Check,
 }
 
 fn key_of(k: Key) -> Vec<u8> {
@@ -532,6 +537,12 @@ impl State {
             }
             return;
         }
+        if crate::fulltext::Check::owns(k.first()) {
+            if let Err(e) = self.fulltext.record(&k, &v) {
+                self.decode_error(k, e);
+            }
+            return;
+        }
         let decoded_key = match Key::decode(&k) {
             Ok(key) => key,
             Err(e) => {
@@ -543,6 +554,10 @@ impl State {
         if let Key::RevPayload { unit, rev } = decoded_key {
             self.counts.payloads += 1;
             self.payloads.insert((unit, rev));
+            // Heads sort before payloads, so the head of `unit` is known here.
+            if let Some(h) = self.heads.get(&unit).filter(|h| h.head_rev == rev && h.lifecycle == Lifecycle::Active) {
+                self.fulltext.expect(unit, h.updated_seq.0, &v);
+            }
             self.check_payload(k, unit, rev, &v);
             return;
         }
@@ -688,6 +703,7 @@ impl State {
         self.check_relations();
         self.check_rel_counts();
         self.check_type_counts();
+        self.check_fulltext();
         self.check_index();
         self.check_type_index();
         self.check_public_ids();
@@ -1010,6 +1026,17 @@ impl State {
                 crate::type_count::count_key(&t),
                 format!("count record of a unit type says {want} active units, the store has {got}"),
             );
+        }
+    }
+
+    /// UNIT-49: the full-text index is what the head payloads say. Skipped
+    /// when a head does not decode (its text is unknown), like UNIT-47.
+    fn check_fulltext(&mut self) {
+        if !self.bad_heads.is_empty() {
+            return;
+        }
+        for (key, detail) in self.fulltext.findings() {
+            self.cross(CrossRule::Unit49, key, detail);
         }
     }
 

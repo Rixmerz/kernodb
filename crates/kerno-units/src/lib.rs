@@ -20,7 +20,8 @@
 //! learned-state store of the result cache ([`cache`]). E7-01 adds the associative
 //! query model and its reference path ([`assoc`]); E7-02 its indexed path and its
 //! plan ([`planner`]). E8-04 persists vectors as derived data, layer version 2
-//! ([`vector_store`], ADR-0020). E8-06 adds summaries as derived data ([`consolidation`]). This crate
+//! ([`vector_store`], ADR-0020). E8-06 adds summaries as derived data ([`consolidation`]). Phase B adds keyword search: a full-text index ranked by
+//! BM25 ([`fulltext`]). This crate
 //! stays separate from `kerno-storage`.
 
 pub mod adj_count;
@@ -37,6 +38,7 @@ pub mod derived_stale;
 pub mod error;
 pub mod export;
 pub mod fingerprint;
+pub mod fulltext;
 pub mod history;
 pub mod ids;
 pub mod import;
@@ -77,6 +79,7 @@ pub use error::{DecodeError, ErrorClass, UnitError, UnitRule};
 pub use fingerprint::{
     FINGERPRINT_VERSION, Fingerprint, FingerprintAlg, FingerprintKey, NormalizedQuery, QueryKind, RelationQuery,
 };
+pub use fulltext::TextHit;
 pub use history::{
     AsOf, ChangeSetInfo, ChangeSetMember, Comparison, HistoryPage, HistoryQuery, Order, Provenance, Revision,
     RevisionView, UnitAt, UnitStates,
