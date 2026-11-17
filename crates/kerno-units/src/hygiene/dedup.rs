@@ -87,8 +87,8 @@ impl<E: TxnEngine> UnitDb<E> {
             };
             report.units_examined += 1;
             let key = match u.payload.as_deref().and_then(normalize_text) {
-                Some(t) => [&[b't'][..], blake3::hash(t.as_bytes()).as_bytes()].concat(),
-                None => [&[b'h'][..], &u.content_hash.digest].concat(),
+                Some(t) => [&b"t"[..], blake3::hash(t.as_bytes()).as_bytes()].concat(),
+                None => [&b"h"[..], &u.content_hash.digest].concat(),
             };
             groups.entry(key).or_default().push(Candidate {
                 id: u.id,

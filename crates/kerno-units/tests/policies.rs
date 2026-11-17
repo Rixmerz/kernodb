@@ -103,8 +103,9 @@ fn stored<E: TxnEngine>(db: &UnitDb<E>) -> Stored {
         let page = snap.scan(start, Bound::Unbounded, 256).expect("scan");
         let n = page.len();
         for (k, _) in &page {
-            // Live-unit count records (`0x73`, units-v5) are outside `Key`.
-            if k.first() == Some(&0x73) {
+            // Live-unit count records (`0x73`, units-v5) and the full-text
+            // index (`0x74`..=`0x76`) are outside `Key`.
+            if matches!(k.first(), Some(0x73..=0x76)) {
                 continue;
             }
             match Key::decode(k).expect("key") {
