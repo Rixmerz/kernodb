@@ -1149,10 +1149,13 @@ impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
         // (P5). Planned here, by reads, before the first write: a refusal
         // leaves no count without its head.
         let live = plan.live.as_ref().map(|(t, d)| self.plan_live(t, *d)).transpose()?;
+        // The full-text entries of the unit follow its text in this same
+        // transaction, planned by reads like the count above.
+        let text = self.plan_fulltext(plan.rev.unit, &plan.writes)?;
         if let Some(l) = live {
             self.put_live(l)?;
         }
-        for w in plan.writes.iter().chain(&derived) {
+        for w in plan.writes.iter().chain(&derived).chain(&text) {
             self.write(w)?;
         }
         self.touched.insert(plan.rev.unit);
@@ -1735,6 +1738,9 @@ impl<'db, E: TxnEngine + 'db> ChangeSet<'db, E> {
         // Last read of the operation: after it only writes remain, so a
         // refusal above leaves no count without its head (P5).
         let live = live.map(|(t, d)| self.plan_live(t, d)).transpose()?;
+        // An import writes the head of a unit here: its text is indexed too.
+        let text = self.plan_fulltext(unit, &writes)?;
+        writes.extend(text);
         self.apply_planned_only(Planned { writes, rev: RevisionId { unit, rev }, kind, live: None }, live)?;
         Ok(())
     }
