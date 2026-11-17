@@ -29,6 +29,7 @@ Stages follow the [roadmap](docs/roadmap/README.md):
 
 | Document | Content |
 |---|---|
+| [Getting started](docs/getting-started.md) | Install the `kerno` crate, open a database, store and retrieve memory in five minutes, and three runnable examples (agent memory, chat history, document store) |
 | [SAD](docs/architecture/SAD.md) | Reference architecture and implementation plan (version 0.3.0) |
 | [ADR index](docs/adr/README.md) | Architecture decisions and their status |
 | [ADR-0001](docs/adr/0001-motor-de-almacenamiento.md) | Storage engine: decision (leveled LSM tree) and M0 evidence |
@@ -49,6 +50,7 @@ crates/kerno-core/      contract shared by the crates: errors, write batches, du
 crates/kerno-storage/   storage engine: leveled LSM tree on format v1, WAL, MANIFEST, transactions; all file access goes through Vfs
 crates/kerno-testkit/   test kit: Vfs with crash and failure simulation, shared test suites and a reference engine
 crates/kerno-units/     units layer over the engine: units, revisions, relations, indexes, planner and derived data
+crates/kerno/           the facade crate `kerno`: one entry point, `Db` (its examples are in crates/kerno/examples/)
 crates/kerno-mcp/       MCP server that gives an AI agent a Kerno database as long-term memory (see crates/kerno-mcp/README.md)
 crates/kerno-cli/       `kerno`, an administration command-line tool for any Kerno database directory (see crates/kerno-cli/README.md)
 examples/               agent-memory: an example that uses only the public API; it is outside the workspace
