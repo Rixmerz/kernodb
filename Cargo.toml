@@ -7,6 +7,7 @@ members = [
     "crates/kerno-units",
     "crates/kerno-mcp",
     "crates/kerno-cli",
+    "crates/kerno",
     "spikes/storage/spike-core",
     "spikes/storage/spike-btree",
     "spikes/storage/spike-lsm",
@@ -22,10 +23,10 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Rixmerz/kernodb"
 
 [workspace.dependencies]
-kerno-core = { path = "crates/kerno-core" }
+kerno-core = { path = "crates/kerno-core", version = "0.0.0" }
 kerno-testkit = { path = "crates/kerno-testkit" }
-kerno-storage = { path = "crates/kerno-storage" }
-kerno-units = { path = "crates/kerno-units" }
+kerno-storage = { path = "crates/kerno-storage", version = "0.0.0" }
+kerno-units = { path = "crates/kerno-units", version = "0.0.0" }
 spike-core = { path = "spikes/storage/spike-core" }
 spike-btree = { path = "spikes/storage/spike-btree" }
 spike-lsm = { path = "spikes/storage/spike-lsm" }

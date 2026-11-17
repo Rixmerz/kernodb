@@ -1,0 +1,19 @@
+[package]
+name = "kerno"
+description = "Kerno: an embedded database of units, revisions and relations, behind one entry point"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["database", "embedded", "storage", "memory", "ai"]
+categories = ["database-implementations"]
+# No `publish` key on purpose: the workspace default is `publish = false`, and this
+# crate is the one meant for crates.io. A lib only: `kerno-cli` already builds a binary
+# called `kerno`, and the two never share a package.
+
+[dependencies]
+kerno-core.workspace = true
+kerno-storage.workspace = true
+kerno-units.workspace = true
