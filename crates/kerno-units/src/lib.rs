@@ -20,10 +20,12 @@
 //! learned-state store of the result cache ([`cache`]). E7-01 adds the associative
 //! query model and its reference path ([`assoc`]); E7-02 its indexed path and its
 //! plan ([`planner`]). E8-04 persists vectors as derived data, layer version 2
-//! ([`vector_store`], ADR-0020). E8-06 adds summaries as derived data ([`consolidation`]). This crate
+//! ([`vector_store`], ADR-0020). E8-06 adds summaries as derived data ([`consolidation`]).
+//! Phase B adds an approximate nearest-neighbour index over those vectors ([`ann`]). This crate
 //! stays separate from `kerno-storage`.
 
 pub mod adj_count;
+pub mod ann;
 pub mod assoc;
 pub mod assoc_rank;
 pub mod cache;
@@ -55,6 +57,7 @@ pub mod types;
 pub mod vector_store;
 pub mod verify;
 
+pub use ann::{AnnConfig, AnnHit, AnnIndex, AnnMetric, SyncReport};
 pub use assoc::{
     AssocDirection, AssocEnding, AssocError, AssocHit, AssocQuery, AssocQueryError, AssocResult, MAX_ASSOC_DEPTH,
     MAX_ASSOC_LIMIT, MAX_ASSOC_VISITS, ProvenanceFilter, SeqWindow, TraceStep,
