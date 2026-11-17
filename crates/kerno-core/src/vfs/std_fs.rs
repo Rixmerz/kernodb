@@ -1,13 +1,18 @@
 use std::any::Any;
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
 use super::{File, OpenMode, Vfs};
 
-/// The real file system (Unix only: relies on `pread`/`pwrite`).
+/// The real file system: `pread`/`pwrite` on Unix, `seek_read`/`seek_write`
+/// on Windows. Durability is verified on Linux only (kerno-storage refuses
+/// `Sync` elsewhere); this type makes no durability claim on Windows.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StdVfs;
 
@@ -19,13 +24,65 @@ impl StdVfs {
 
 struct StdFile(fs::File);
 
+/// `read_exact_at` over a positional read that may return fewer bytes than
+/// asked (Windows `seek_read`): loops until `buf` is full, retries
+/// `Interrupted`, and fails with `UnexpectedEof` when the read returns 0.
+#[cfg(any(windows, test))]
+fn read_exact_with(
+    mut read: impl FnMut(&mut [u8], u64) -> io::Result<usize>,
+    mut buf: &mut [u8],
+    mut offset: u64,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        match read(buf, offset) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer")),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// `write_all_at` over a positional write that may write fewer bytes than
+/// given (Windows `seek_write`): loops until `buf` is written, retries
+/// `Interrupted`, and fails with `WriteZero` when the write returns 0.
+#[cfg(any(windows, test))]
+fn write_all_with(
+    mut write: impl FnMut(&[u8], u64) -> io::Result<usize>,
+    mut buf: &[u8],
+    mut offset: u64,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        match write(buf, offset) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer")),
+            Ok(n) => {
+                buf = &buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 impl File for StdFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
-        self.0.read_exact_at(buf, offset)
+        #[cfg(unix)]
+        return self.0.read_exact_at(buf, offset);
+        #[cfg(windows)]
+        return read_exact_with(|b, o| self.0.seek_read(b, o), buf, offset);
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
-        self.0.write_all_at(buf, offset)
+        #[cfg(unix)]
+        return self.0.write_all_at(buf, offset);
+        #[cfg(windows)]
+        return write_all_with(|b, o| self.0.seek_write(b, o), buf, offset);
     }
 
     fn len(&self) -> io::Result<u64> {
@@ -213,5 +270,82 @@ mod tests {
         }
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// The Windows read/write loops, run on every platform against an in-memory
+/// "file" that returns short reads and writes and an `Interrupted` now and then.
+#[cfg(test)]
+mod positional_loops {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// An in-memory file: each call moves at most 3 bytes, every 4th call
+    /// fails with `Interrupted`.
+    #[derive(Default)]
+    struct Fake {
+        data: RefCell<Vec<u8>>,
+        calls: Cell<u32>,
+    }
+
+    impl Fake {
+        fn interrupted(&self) -> bool {
+            self.calls.set(self.calls.get() + 1);
+            self.calls.get().is_multiple_of(4)
+        }
+
+        fn read(&self, b: &mut [u8], o: u64) -> io::Result<usize> {
+            if self.interrupted() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let d = self.data.borrow();
+            let o = o as usize;
+            let n = b.len().min(3).min(d.len().saturating_sub(o));
+            b[..n].copy_from_slice(&d[o..o + n]);
+            Ok(n)
+        }
+
+        fn write(&self, b: &[u8], o: u64) -> io::Result<usize> {
+            if self.interrupted() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let mut d = self.data.borrow_mut();
+            let o = o as usize;
+            let n = b.len().min(3);
+            if d.len() < o + n {
+                d.resize(o + n, 0);
+            }
+            d[o..o + n].copy_from_slice(&b[..n]);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn short_reads_and_writes_are_looped_until_the_buffer_is_done() {
+        let f = Fake::default();
+        let payload: Vec<u8> = (0..100u8).collect();
+        write_all_with(|b, o| f.write(b, o), &payload, 5).unwrap();
+        assert_eq!(&f.data.borrow()[5..], &payload[..]);
+        let mut back = vec![0u8; payload.len()];
+        read_exact_with(|b, o| f.read(b, o), &mut back, 5).unwrap();
+        assert_eq!(back, payload);
+    }
+
+    #[test]
+    fn read_past_the_end_is_unexpected_eof_and_empty_buffers_do_nothing() {
+        let f = Fake { data: RefCell::new(vec![1, 2, 3, 4]), ..Fake::default() };
+        let mut buf = [0u8; 8];
+        assert_eq!(read_exact_with(|b, o| f.read(b, o), &mut buf, 0).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        read_exact_with(|b, o| f.read(b, o), &mut [], 1 << 40).unwrap();
+        write_all_with(|b, o| f.write(b, o), &[], 1 << 40).unwrap();
+        assert_eq!(f.data.borrow().len(), 4);
+    }
+
+    #[test]
+    fn a_zero_write_is_write_zero_and_other_errors_pass_through() {
+        let err = write_all_with(|_, _| Ok(0), b"x", 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        let err = read_exact_with(|_, _| Err(io::ErrorKind::PermissionDenied.into()), &mut [0u8; 1], 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
