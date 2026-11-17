@@ -6,6 +6,7 @@ use std::fmt;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use super::{EmbedError, EmbeddingProvider};
 use crate::vector_store::{MAX_DIM, MAX_PROFILE_LEN};
@@ -64,8 +65,12 @@ impl OpenAiCompatible {
         if model.is_empty() || model.len() > MAX_PROFILE_LEN {
             return Err(EmbedError::Provider(format!("the model name must have 1..={MAX_PROFILE_LEN} bytes")));
         }
+        // The platform's TLS and trust store (SecureTransport, OpenSSL, SChannel).
+        // ureq panics on its default roots when no webpki roots are compiled in,
+        // so the provider and the roots are named here.
+        let tls = TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build();
         let agent: ureq::Agent =
-            ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).build().into();
+            ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).tls_config(tls).build().into();
         Ok(OpenAiCompatible {
             agent,
             url: format!("{}/embeddings", base_url.trim_end_matches('/')),
@@ -185,6 +190,19 @@ mod tests {
         assert!(!format!("{p:?}").contains("sk-not-a-real-key"));
     }
 
+    /// An https request builds the TLS connector (ureq panics there if the root
+    /// certificates are not named). The server accepts and hangs up, so the
+    /// handshake fails: an `Err`, never a panic.
+    #[test]
+    fn https_fails_cleanly_when_the_handshake_does() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("https://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || drop(listener.accept().unwrap()));
+        let p = OpenAiCompatible::new(&base, "tiny", 2).unwrap();
+        assert!(matches!(p.embed(&["a"]), Err(EmbedError::Provider(_))));
+        server.join().unwrap();
+    }
+
     /// One request against a one-shot local server: the path, the bearer
     /// token and the JSON body are what the endpoint expects.
     #[test]
@@ -224,6 +242,8 @@ mod tests {
         let request = server.join().unwrap();
         assert!(request.starts_with("POST /v1/embeddings "), "{request}");
         assert!(request.to_ascii_lowercase().contains("authorization: bearer test-token"));
-        assert!(request.contains(r#""model":"tiny""#) && request.contains(r#""input":["a","b"]"#), "{request}");
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!((&body["model"], &body["input"]), (&json!("tiny"), &json!(["a", "b"])), "{body}");
     }
 }

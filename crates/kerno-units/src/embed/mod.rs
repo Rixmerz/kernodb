@@ -23,7 +23,9 @@
 //!   a blocking client of the `POST {base_url}/embeddings` endpoint that
 //!   OpenAI, Azure OpenAI, Ollama, llama.cpp's server, vLLM and LM Studio
 //!   all speak. It is the way to use a remote API **or** a local model: only
-//!   the base URL changes.
+//!   the base URL changes. HTTPS uses the platform's TLS and trust store
+//!   (SecureTransport, SChannel or OpenSSL: on Linux, building with the feature
+//!   needs the OpenSSL development files); no TLS library is vendored.
 //!
 //! # Plugging a model in
 //!
@@ -58,9 +60,12 @@
 //!   swapped, and units re-embedded, at any time. The recipe (provider
 //!   [`profile`] and `dim`) is part of the datum's identity, so vectors of two
 //!   models never share an id. **Give each model its own profile.**
-//! * **Text units only.** The text of a unit is its payload as UTF-8; a unit
-//!   with no payload or a payload that is not UTF-8 is refused
-//!   ([`EmbedError::NotText`]) and nothing is written.
+//! * **Text units only.** The text of a unit is its payload as UTF-8; an empty
+//!   payload (nothing to embed: a zero vector has no direction and APIs refuse
+//!   an empty input) or one that is not UTF-8 is refused
+//!   ([`EmbedError::NotText`]) and nothing is written. A unit that does not
+//!   exist or is deleted is [`EmbedError::Derived`] with
+//!   [`DerivedStaleError::MissingSource`], also writing nothing.
 //! * **Provider output is checked, not trusted.** One vector per text, each of
 //!   length [`dim`], every element finite; otherwise [`EmbedError::BadOutput`]
 //!   and nothing is written.
@@ -189,6 +194,9 @@ impl<E: TxnEngine> DerivedDb<E> {
         let mut texts = Vec::with_capacity(units.len());
         for &unit in units {
             let input = self.read_input(unit)?.ok_or(DerivedStaleError::MissingSource(unit))?;
+            if input.payload.is_empty() {
+                return Err(EmbedError::NotText(unit));
+            }
             texts.push(String::from_utf8(input.payload.clone()).map_err(|_| EmbedError::NotText(unit))?);
             inputs.push(input);
         }
@@ -200,6 +208,9 @@ impl<E: TxnEngine> DerivedDb<E> {
         }
         if let Some(i) = vectors.iter().position(|v| v.len() != dim) {
             return Err(EmbedError::BadOutput(format!("vector {i} has {} elements, dim is {dim}", vectors[i].len())));
+        }
+        if let Some(i) = vectors.iter().position(|v| !v.iter().all(|x| x.is_finite())) {
+            return Err(EmbedError::BadOutput(format!("vector {i} has a non-finite element")));
         }
         let params = BTreeMap::from([("dim".to_owned(), dim.to_string())]);
         let mut cs = self.begin_changeset(meta)?;

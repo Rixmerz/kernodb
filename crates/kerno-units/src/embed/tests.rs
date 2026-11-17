@@ -152,6 +152,29 @@ fn a_unit_that_is_not_text_refuses_the_whole_batch() {
 }
 
 #[test]
+fn an_empty_payload_is_not_text_and_writes_nothing() {
+    let db = open_with(hashing(8));
+    let (good, empty) = (create(&db, b"fine"), create(&db, b""));
+    let seq = seq_of(&db);
+    let err = db.embed_units(&[good, empty], ChangeMeta::default()).unwrap_err();
+    assert!(matches!(err, EmbedError::NotText(u) if u == empty), "{err}");
+    assert_eq!(seq_of(&db), seq, "nothing was written");
+}
+
+#[test]
+fn a_deleted_unit_is_a_missing_source_and_writes_nothing() {
+    let db = open_with(hashing(8));
+    let u = create(&db, b"soon gone");
+    let mut cs = db.begin_changeset(ChangeMeta::default()).unwrap();
+    cs.delete(u, None).unwrap();
+    cs.commit().unwrap();
+    let seq = seq_of(&db);
+    let err = db.embed_units(&[u], ChangeMeta::default()).unwrap_err();
+    assert!(matches!(err, EmbedError::Derived(DerivedStaleError::MissingSource(m)) if m == u), "{err}");
+    assert_eq!(seq_of(&db), seq, "nothing was written");
+}
+
+#[test]
 fn a_missing_unit_is_an_error_naming_it() {
     let db = open_with(hashing(8));
     let ghost = UnitId([9; 16]);
@@ -166,12 +189,14 @@ fn provider_output_is_checked() {
         (Ok(vec![]), "no vectors for one text"),
         (Ok(vec![vec![1.0; 4], vec![1.0; 4]]), "two vectors for one text"),
         (Ok(vec![vec![1.0; 3]]), "a vector of the wrong length"),
-        (Ok(vec![vec![f32::NAN; 4]]), "a non-finite element"),
+        (Ok(vec![vec![f32::NAN; 4]]), "a NaN element"),
+        (Ok(vec![vec![1.0, f32::INFINITY, 1.0, 1.0]]), "an infinite element"),
     ] {
         let db = open_with(u8s(out));
         let u = create(&db, b"x");
         let seq = seq_of(&db);
-        assert!(db.embed_units(&[u], ChangeMeta::default()).is_err(), "{what}");
+        let err = db.embed_units(&[u], ChangeMeta::default());
+        assert!(matches!(err, Err(EmbedError::BadOutput(_))), "{what}: {err:?}");
         assert_eq!(seq_of(&db), seq, "{what}: nothing was written");
     }
     let db = open_with(u8s(Err("boom".into())));

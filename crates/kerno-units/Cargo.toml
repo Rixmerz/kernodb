@@ -13,8 +13,10 @@ kerno-core.workspace = true
 crc32c.workspace = true
 blake3.workspace = true
 # Only for the `embed-openai` feature: a remote or local OpenAI-compatible
-# embedding endpoint. Never reached by kerno-core or by a default build.
-ureq = { version = "3", optional = true, features = ["json"] }
+# embedding endpoint. Never reached by kerno-core or by a default build. TLS is
+# the platform's (`native-tls`), not rustls: rustls pulls ring, rustls-webpki
+# and webpki-roots, whose licences deny.toml does not allow.
+ureq = { version = "3", optional = true, default-features = false, features = ["json", "native-tls-no-default"] }
 serde_json = { version = "1", optional = true }
 
 [features]
