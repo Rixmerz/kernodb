@@ -7,7 +7,7 @@ use kerno_core::contract::TxnEngine;
 use super::{Hygiene, change_meta, retirable_relations, retire};
 use crate::db::{CommitInfo, UnitDb};
 use crate::error::UnitError;
-use crate::types::{Lifecycle, RevNo, UnitId};
+use crate::types::{RevNo, UnitId};
 
 /// What [`UnitDb::expire_due`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -101,7 +101,7 @@ mod tests {
     use crate::history::{HistoryQuery, Order};
     use crate::hygiene::DUPLICATE_OF;
     use crate::hygiene::testutil::{HOUR, T0, fixture};
-    use crate::types::{RelationProvenance, Timestamp};
+    use crate::types::{Lifecycle, RelationProvenance, Timestamp};
 
     fn ttl(micros_from_t0: i64) -> Vec<u8> {
         Hygiene { expires_at: Some(Timestamp(T0.0 + micros_from_t0)), ..Hygiene::default() }.encode().unwrap()
@@ -132,7 +132,7 @@ mod tests {
 
         // It left the active set but not the history: an Archive revision
         // with the pass's reason and actor.
-        let q = HistoryQuery { from: None, to: None, order: Order::Ascending, limit: 10, with_payload: false };
+        let q = HistoryQuery { from: None, to: None, order: Order::Asc, limit: 10, with_payload: false };
         let revs = f.db.history(short, q).unwrap();
         assert_eq!(revs.len(), 2);
         assert_eq!(revs[1].kind, crate::types::RevisionKind::Archive);

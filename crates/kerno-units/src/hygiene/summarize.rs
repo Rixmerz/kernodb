@@ -51,7 +51,8 @@ pub struct SummaryProvenance {
 }
 
 fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), UnitError> {
-    let len = u16::try_from(s.len()).map_err(|_| UnitError::InvalidArgument("summarizer text field too long".into()))?;
+    let len =
+        u16::try_from(s.len()).map_err(|_| UnitError::InvalidArgument("summarizer text field too long".into()))?;
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(s.as_bytes());
     Ok(())
@@ -219,12 +220,17 @@ impl<E: TxnEngine> UnitDb<E> {
             let Some(payload) = u.payload.clone() else {
                 return Err(UnitError::InvalidArgument(format!("unit {} has no payload to summarize", u.id)));
             };
-            inputs.push(SourceInput { id: RevisionId { unit: u.id, rev: u.head }, content_hash: u.content_hash, payload });
+            inputs.push(SourceInput {
+                id: RevisionId { unit: u.id, rev: u.head },
+                content_hash: u.content_hash,
+                payload,
+            });
         }
         let text = summarizer
             .summarize(&inputs)
             .ok_or_else(|| UnitError::InvalidArgument("the summarizer produced no text".into()))?;
-        let importance = picked.iter().map(|(u, _)| Hygiene::of(u).map(|h| h.importance)).try_fold(0, |m, i| i.map(|i| m.max(i)))?;
+        let importance =
+            picked.iter().map(|(u, _)| Hygiene::of(u).map(|h| h.importance)).try_fold(0, |m, i| i.map(|i| m.max(i)))?;
         let provenance = SummaryProvenance {
             method: summarizer.method().to_owned(),
             version: summarizer.version(),
@@ -234,13 +240,10 @@ impl<E: TxnEngine> UnitDb<E> {
         };
         let metadata = Hygiene { importance, expires_at: None, user: provenance.encode()? }.encode()?;
 
-        let mut cs = self.begin_changeset(change_meta(format!("kerno.hygiene: consolidated {} units", picked.len())))?;
-        let summary = cs.create(NewUnit {
-            unit_type: SUMMARY_TYPE.to_owned(),
-            schema_version: 1,
-            metadata,
-            payload: text,
-        })?;
+        let mut cs =
+            self.begin_changeset(change_meta(format!("kerno.hygiene: consolidated {} units", picked.len())))?;
+        let summary =
+            cs.create(NewUnit { unit_type: SUMMARY_TYPE.to_owned(), schema_version: 1, metadata, payload: text })?;
         let mut gone = std::collections::BTreeSet::new();
         let mut relations_removed = 0;
         for (u, relations) in &picked {
@@ -293,11 +296,7 @@ mod tests {
         assert_eq!((p.method.as_str(), p.version), (TruncatingSummarizer::METHOD, 3));
         assert_eq!(p.params, s.params());
         assert_eq!(p.sources, done.sources);
-        let inputs = [a, b].map(|id| {
-            let u = f.db.get_unit(id).unwrap().unwrap();
-            SourceInput { id: RevisionId { unit: id, rev: u.head }, content_hash: u.content_hash, payload: vec![] }
-        });
-        assert_eq!(p.input_hash, input_hash(&inputs));
+        assert_eq!(p.input_hash, crate::derived_stale::input_hash_of_ids(&done.sources));
         let cs = f.db.snapshot().unwrap().change_set(done.commit.change_set).unwrap().unwrap();
         assert_eq!(cs.reason.as_deref(), Some("kerno.hygiene: consolidated 2 units"));
         assert_eq!(cs.members.len(), 3, "the summary and the two archived sources commit together");

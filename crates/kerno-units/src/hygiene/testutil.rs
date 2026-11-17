@@ -4,12 +4,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use kerno_core::contract::TxnEngine;
 use kerno_testkit::emulated::Emulated;
 use kerno_testkit::reference::LogEngine;
 use kerno_testkit::vfs::SimVfs;
 
-use crate::clock::{CounterIds, FixedClock};
+use crate::clock::{Clock, CounterIds, FixedClock};
 use crate::db::{ChangeMeta, NewUnit, UnitConfig, UnitDb};
 use crate::types::{Timestamp, UnitId};
 
@@ -28,8 +27,7 @@ pub fn fixture() -> Fixture {
     let disk = SimVfs::new(0);
     let clock = Arc::new(FixedClock::new(T0));
     let cfg = UnitConfig::with_sources(clock.clone(), Arc::new(CounterIds::new(1)));
-    let engine = Engine::open(disk.as_vfs(), Path::new("db"), &cfg.engine).expect("open engine");
-    let db = UnitDb::from_engine(engine, &cfg).expect("open layer");
+    let db = UnitDb::<Engine>::open(disk.as_vfs(), Path::new("/db"), &cfg).expect("open layer");
     Fixture { db, clock, _disk: disk }
 }
 
