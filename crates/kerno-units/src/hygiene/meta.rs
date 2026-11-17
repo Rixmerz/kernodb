@@ -91,7 +91,8 @@ impl Hygiene {
 
     /// The hygiene data of `unit`: [`Hygiene::default`] for plain metadata.
     pub fn of(unit: &Unit) -> Result<Hygiene, UnitError> {
-        Ok(Self::decode(&unit.metadata)?.unwrap_or_else(|| Hygiene { user: unit.metadata.clone(), ..Hygiene::default() }))
+        Ok(Self::decode(&unit.metadata)?
+            .unwrap_or_else(|| Hygiene { user: unit.metadata.clone(), ..Hygiene::default() }))
     }
 
     /// Whether the TTL has passed at `now`.
