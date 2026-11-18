@@ -23,7 +23,8 @@
 //! ([`vector_store`], ADR-0020). E8-06 adds summaries as derived data ([`consolidation`]).
 //! Phase B adds keyword search: a full-text index ranked by BM25 ([`fulltext`]),
 //! an approximate nearest-neighbour index over those vectors ([`ann`]), and
-//! pluggable embedding providers ([`embed`]). This crate
+//! pluggable embedding providers ([`embed`]), and hybrid retrieval that fuses the three
+//! with the relation graph ([`hybrid`]). This crate
 //! stays separate from `kerno-storage`.
 
 pub mod adj_count;
@@ -44,6 +45,7 @@ pub mod export;
 pub mod fingerprint;
 pub mod fulltext;
 pub mod history;
+pub mod hybrid;
 pub mod hygiene;
 pub mod ids;
 pub mod import;
@@ -91,6 +93,9 @@ pub use history::{
     AsOf, ChangeSetInfo, ChangeSetMember, Comparison, HistoryPage, HistoryQuery, Order, Provenance, Revision,
     RevisionView, UnitAt, UnitStates,
 };
+pub use hybrid::{
+    HybridError, HybridHit, HybridOutcome, HybridQuery, HybridQueryError, HybridWeights, RRF_K, SEED_COUNT, SignalScore,
+};
 pub use ids::{PUBLIC_ID_RECORD_VERSION, PUBLIC_ID_TEXT_VERSION, PublicId, PublicIdError};
 pub use index::{IndexPath, IndexState, IndexStatus, QueryOutcome, QuerySource, UnitFilter};
 pub use model::{ModelChange, ModelChangeSet, ModelError, ModelRevision, ModelUnitAt, UnitModel};
@@ -101,7 +106,10 @@ pub use observation::{
 pub use payload::{
     ContentHash, HashAlg, MAX_PAYLOAD_LEN, PayloadDecl, PayloadError, PayloadRule, VerifiedPayload, verify_payload,
 };
-pub use plan::{CacheView, Candidate, Cost, Plan, PlanError, PlanPath, Reason, Unusable, Usability};
+pub use plan::{
+    CacheView, Candidate, Cost, HybridPlan, Plan, PlanError, PlanPath, Reason, Signal, SignalPlan, SignalState,
+    SkipReason, Unusable, Usability,
+};
 pub use planner::{AssocOutcome, Fallback, FallbackCause, PLANNER_VERSION, RelationsOutcome, Violation};
 pub use retention::{CompactReport, RetentionBudget, RetentionPacing, RetentionPolicy, RetentionReport, RetentionRule};
 pub use suppression::SuppressionReport;

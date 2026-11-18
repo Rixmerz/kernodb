@@ -70,15 +70,17 @@ use kerno_core::contract::{Engine, Snapshot};
 
 use std::time::Instant;
 
+use crate::ann::AnnIndex;
 use crate::assoc::{AssocError, AssocQuery, AssocResult};
 use crate::cache::{CacheEntry, CacheFallbackCause, CachedQuery, CachedResult, Dependencies, Lookup, Peek};
 use crate::codec::{Adjacency, Key, TAG_REL, TAG_REL_IN, TAG_REL_OUT};
 use crate::db::{Relation, Unit, UnitSnapshot, context, corruption, key};
 use crate::error::UnitError;
 use crate::fingerprint::{FingerprintKey, NormalizedQuery, QueryKind, RelationQuery};
+use crate::hybrid::{HybridError, HybridQuery, RRF_K};
 use crate::index::{IndexPath, IndexState, IndexStatus, QueryOutcome, QuerySource, UnitFilter};
 use crate::observation::{Ended, ErrorKind, Observed};
-use crate::plan::{CacheView, Candidate, Cost, Decision, Plan, PlanError, PlanPath, Unusable, Usability};
+use crate::plan::{CacheView, Candidate, Cost, Decision, HybridPlan, Plan, PlanError, PlanPath, Unusable, Usability};
 use crate::types::{Direction, Lifecycle, UnitId};
 
 /// Version of the planner, recorded in every observation (E5-03). Bump it
@@ -409,6 +411,25 @@ impl<E: Engine> UnitSnapshot<E> {
         let seeds: BTreeSet<UnitId> = q.seeds.iter().copied().collect();
         let decision = self.decide_assoc(q, &seeds)?;
         Ok(Plan::of(NormalizedQuery::of_assoc(q).fingerprint(key), decision, CacheView::NotApplicable))
+    }
+
+    /// The plan of a hybrid query ([`crate::hybrid`]) on this snapshot: each
+    /// signal with its weight, whether it ran and how many candidates it
+    /// returned, the rank offset of the fusion, and, when the graph signal
+    /// ran, the [`Plan`] of its expansion ([`explain_assoc`](Self::explain_assoc)).
+    /// Unlike the other `explain_*`, it runs the signals (reads only): the
+    /// graph's seeds are the answer of the text and vector signals, so the
+    /// plan cannot be known without them. The graph plan holds the fingerprint
+    /// of the expansion's shape under `key`, never a seed.
+    pub fn explain_hybrid<A: Engine>(
+        &self,
+        key: &FingerprintKey,
+        q: &HybridQuery,
+        ann: Option<&AnnIndex<A>>,
+    ) -> Result<HybridPlan, HybridError> {
+        let s = self.hybrid_signals(q, ann)?;
+        let graph = s.graph.as_ref().map(|(aq, _)| self.explain_assoc(key, aq)).transpose()?;
+        Ok(HybridPlan { signals: s.plans, rrf_k: RRF_K, graph })
     }
 
     /// The plan `query` follows for `filter` on this snapshot, to inspect:

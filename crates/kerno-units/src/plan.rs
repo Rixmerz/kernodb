@@ -359,3 +359,84 @@ impl Plan {
         self.decision.reason
     }
 }
+
+/// A signal of a hybrid query ([`crate::hybrid`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Signal {
+    /// Keywords: BM25 over the full-text index.
+    Text,
+    /// Meaning: nearest neighbours in the HNSW index.
+    Vector,
+    /// Relations: the neighbourhood of the best text and vector hits.
+    Graph,
+}
+
+impl Signal {
+    /// Every signal, in the order a [`HybridPlan`] lists them.
+    pub const ALL: [Signal; 3] = [Signal::Text, Signal::Vector, Signal::Graph];
+}
+
+/// Why a signal of a hybrid query did not run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SkipReason {
+    /// Its weight is 0.
+    ZeroWeight,
+    /// The text has no term the full-text index could match.
+    NoQueryText,
+    /// No vector index was given.
+    NoVectorIndex,
+    /// A vector index was given, but the query has no vector and no provider
+    /// embedded its text.
+    NoQueryVector,
+    /// The query's depth is 0.
+    NoExpansion,
+    /// The text and vector signals found nothing to expand from.
+    NoSeeds,
+}
+
+/// Whether a signal ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SignalState {
+    Used,
+    Skipped(SkipReason),
+}
+
+/// What one signal of a hybrid query did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SignalPlan {
+    pub signal: Signal,
+    pub weight: f64,
+    pub state: SignalState,
+    /// Candidates the signal returned to the fusion; 0 when skipped.
+    pub candidates: usize,
+}
+
+/// How a hybrid query is answered and why: each signal with its weight, state
+/// and candidate count, the rank offset of the fusion, and the [`Plan`] of the
+/// graph expansion when it ran. See [`crate::hybrid`]. Unlike a [`Plan`] it
+/// holds no fingerprint: a hybrid query is not cached, and its graph plan
+/// carries the fingerprint of the expansion.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HybridPlan {
+    pub(crate) signals: Vec<SignalPlan>,
+    pub(crate) rrf_k: f64,
+    pub(crate) graph: Option<Plan>,
+}
+
+impl HybridPlan {
+    /// Each signal, in the order of [`Signal::ALL`].
+    pub fn signals(&self) -> &[SignalPlan] {
+        &self.signals
+    }
+
+    /// The `k` of `weight / (k + rank)`.
+    pub fn rrf_k(&self) -> f64 {
+        self.rrf_k
+    }
+
+    /// The plan of the graph expansion: its candidate paths, costs and choice.
+    /// `None` when the graph signal was skipped.
+    pub fn graph(&self) -> Option<&Plan> {
+        self.graph.as_ref()
+    }
+}
