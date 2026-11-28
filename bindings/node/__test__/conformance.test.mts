@@ -10,7 +10,6 @@ import { execFileSync } from 'node:child_process'
 import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, test } from 'node:test'
 
 import { open, type CommitOp, type Db } from '../index.js'
@@ -18,7 +17,8 @@ import { open, type CommitOp, type Db } from '../index.js'
 const MISSING = '00'.repeat(16)
 const MIB = 1024 * 1024
 const ROOT = new URL('../../../', import.meta.url)
-const NODE_README = readFileSync(new URL('bindings/node/README.md', ROOT), 'utf8')
+// A Windows checkout may turn LF into CRLF; the examples are matched with LF.
+const NODE_README = readFileSync(new URL('bindings/node/README.md', ROOT), 'utf8').replaceAll('\r\n', '\n')
 
 let dir: string
 let db: Db
@@ -68,7 +68,7 @@ test('the README quickstart runs as written', () => {
   const block = /```js\n(import \{ open \}[\s\S]*?)```/.exec(NODE_README)?.[1]
   assert.ok(block, 'the quickstart block is in the README')
   const script = block
-    .replace("'@rixmerz/kernodb'", JSON.stringify(pathToFileURL(new URL('bindings/node/index.js', ROOT).pathname).href))
+    .replace("'@rixmerz/kernodb'", JSON.stringify(new URL('bindings/node/index.js', ROOT).href))
     .replace("'./memory-db'", JSON.stringify(join(dir, 'memory-db')))
   const file = join(dir, 'memory.mjs')
   writeFileSync(file, script)
